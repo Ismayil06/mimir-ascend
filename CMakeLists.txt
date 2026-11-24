@@ -24,71 +24,145 @@ elseif(MLIR_VERSION_MAJOR LESS MIM_ASCEND_MLIR_MIN OR MLIR_VERSION_MAJOR GREATER
     return()
 endif()
 
-# MLIRConfig only names the tool, so resolve it against the installation the dialect libraries come from.
-if(NOT EXISTS "${MLIR_TABLEGEN_EXE}")
-    find_program(MIM_ASCEND_MLIR_TBLGEN mlir-tblgen REQUIRED HINTS "${LLVM_TOOLS_BINARY_DIR}")
-    set(MLIR_TABLEGEN_EXE "${MIM_ASCEND_MLIR_TBLGEN}")
+# HIVM/HACC come from a BiShengIR build of third_party/AscendNPU-IR against the same LLVM/MLIR.
+# BISHENGIR_DIR is the BiShengIR build directory (LLVM's tools/bishengir) or an install prefix.
+set(MIM_ASCEND_BISHENGIR_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/AscendNPU-IR")
+set(MIM_ASCEND_BISHENGIR_SRC_INCLUDE "${MIM_ASCEND_BISHENGIR_SOURCE}/bishengir/include")
+
+if(NOT EXISTS "${MIM_ASCEND_BISHENGIR_SRC_INCLUDE}/bishengir/Dialect/HIVM/IR/HIVM.h")
+    message(STATUS
+        "MimIR ascend: AscendNPU-IR submodule missing under third_party/AscendNPU-IR; "
+        "run `git submodule update --init --recursive`. Skipping the plugin."
+    )
+    return()
 endif()
 
-list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}" "${LLVM_CMAKE_DIR}")
-include(TableGen)
-include(AddLLVM)
-include(AddMLIR)
+if(NOT BISHENGIR_DIR)
+    message(STATUS
+        "MimIR ascend: BISHENGIR_DIR not set; skipping the plugin. "
+        "Build AscendNPU-IR as an LLVM external project with -DBISHENGIR_BUILD_STANDALONE_IR_ONLY=ON "
+        "and point BISHENGIR_DIR at that BiShengIR build (or install) directory."
+    )
+    return()
+endif()
 
-# mlir_tablegen derives its -I flags from this directory's include path.
-include_directories(SYSTEM ${MLIR_INCLUDE_DIRS})
-
-# Generates <dialect>_{enums,dialect,attrs,ops}.{h,cpp}.inc below ${CMAKE_CURRENT_BINARY_DIR}.
-function(mim_ascend_dialect dialect)
-    cmake_parse_arguments(PARSE_ARGV 1 ARG "OPS" "" "")
-
-    set(LLVM_TARGET_DEFINITIONS "include/mim/plug/ascend/${dialect}_dialect.td")
-    mlir_tablegen("${dialect}_enums.h.inc" -gen-enum-decls)
-    mlir_tablegen("${dialect}_enums.cpp.inc" -gen-enum-defs)
-    mlir_tablegen("${dialect}_dialect.h.inc" -gen-dialect-decls -dialect=${dialect})
-    mlir_tablegen("${dialect}_dialect.cpp.inc" -gen-dialect-defs -dialect=${dialect})
-    mlir_tablegen("${dialect}_attrs.h.inc" -gen-attrdef-decls -attrdefs-dialect=${dialect})
-    mlir_tablegen("${dialect}_attrs.cpp.inc" -gen-attrdef-defs -attrdefs-dialect=${dialect})
-    if(ARG_OPS)
-        mlir_tablegen("${dialect}_ops.h.inc" -gen-op-decls)
-        mlir_tablegen("${dialect}_ops.cpp.inc" -gen-op-defs)
+set(MIM_ASCEND_BISHENGIR_GEN_INCLUDE "")
+foreach(candidate
+        "${BISHENGIR_DIR}/bishengir/include"
+        "${BISHENGIR_DIR}/include")
+    if(EXISTS "${candidate}/bishengir/Dialect/HIVM/IR/HIVMDialect.h.inc")
+        set(MIM_ASCEND_BISHENGIR_GEN_INCLUDE "${candidate}")
+        break()
     endif()
+endforeach()
+if(NOT MIM_ASCEND_BISHENGIR_GEN_INCLUDE)
+    message(STATUS
+        "MimIR ascend: no generated BiShengIR headers under BISHENGIR_DIR=${BISHENGIR_DIR}; "
+        "skipping the plugin."
+    )
+    return()
+endif()
 
-    add_public_tablegen_target(mim_ascend_${dialect}_inc)
-endfunction()
+set(MIM_ASCEND_BISHENGIR_LIB_HINTS
+    "${BISHENGIR_DIR}/lib"
+    "${BISHENGIR_DIR}/../lib"
+    ${LLVM_LIBRARY_DIRS}
+)
 
-mim_ascend_dialect(hacc)
-mim_ascend_dialect(hivm OPS)
+# Closure of BiShengIRHIVMDialect / BiShengIRHACCDialect when built STANDALONE_IR_ONLY.
+set(MIM_ASCEND_BISHENGIR_LIBS
+    BiShengIRHIVMDialect
+    BiShengIRHACCDialect
+    BiShengIRHACCUtils
+    BiShengIRHACCTransforms
+    BiShengIRAnnotationDialect
+    BiShengIRScopeDialect
+    BiShengIRSymbolDialect
+    BiShengIRMathExtDialect
+    BiShengIRMemRefExtDialect
+    BiShengIRDialectUtils
+    BiShengIRHFusionDialect
+    BiShengIRMemRefDialect
+    BiShengIRTensorDialect
+)
+
+set(MIM_ASCEND_BISHENGIR_FOUND_LIBS "")
+set(MIM_ASCEND_BISHENGIR_MISSING "")
+foreach(lib IN LISTS MIM_ASCEND_BISHENGIR_LIBS)
+    find_library(MIM_ASCEND_${lib}_PATH
+        NAMES "${lib}"
+        HINTS ${MIM_ASCEND_BISHENGIR_LIB_HINTS}
+        NO_DEFAULT_PATH
+    )
+    if(NOT MIM_ASCEND_${lib}_PATH)
+        find_library(MIM_ASCEND_${lib}_PATH NAMES "${lib}" HINTS ${MIM_ASCEND_BISHENGIR_LIB_HINTS})
+    endif()
+    if(MIM_ASCEND_${lib}_PATH)
+        list(APPEND MIM_ASCEND_BISHENGIR_FOUND_LIBS "${MIM_ASCEND_${lib}_PATH}")
+    else()
+        list(APPEND MIM_ASCEND_BISHENGIR_MISSING "${lib}")
+    endif()
+endforeach()
+
+if(MIM_ASCEND_BISHENGIR_MISSING)
+    message(STATUS
+        "MimIR ascend: BiShengIR libraries not found (${MIM_ASCEND_BISHENGIR_MISSING}); "
+        "skipping the plugin. Set BISHENGIR_DIR to a build that produced them."
+    )
+    return()
+endif()
 
 add_mim_plugin(ascend
     SOURCES
         src/mim/plug/ascend/ascend.cpp
         src/mim/plug/ascend/emit.cpp
-        src/mim/plug/ascend/hacc_dialect.cpp
         src/mim/plug/ascend/hfusion.cpp
         src/mim/plug/ascend/hivm.cpp
-        src/mim/plug/ascend/hivm_dialect.cpp
         src/mim/plug/ascend/kernel.cpp
 )
 
-add_dependencies(mim_ascend mim_ascend_hacc_inc mim_ascend_hivm_inc)
-# The generated .inc files are included as system headers so -Wall -Wextra stays about hand-written code.
-target_include_directories(mim_ascend SYSTEM PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(mim_ascend SYSTEM PRIVATE
+    "${MIM_ASCEND_BISHENGIR_SRC_INCLUDE}"
+    "${MIM_ASCEND_BISHENGIR_GEN_INCLUDE}"
+    ${MLIR_INCLUDE_DIRS}
+)
 separate_arguments(ASCEND_LLVM_DEFS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 target_compile_options(mim_ascend PRIVATE ${ASCEND_LLVM_DEFS})
 target_link_libraries(mim_ascend PRIVATE
+    ${MIM_ASCEND_BISHENGIR_FOUND_LIBS}
+    MLIRArithDialect
+    MLIRBufferizationDialect
+    MLIRControlFlowInterfaces
+    MLIRDLTIDialect
+    MLIRDestinationStyleOpInterface
     MLIRFuncDialect
+    MLIRFunctionInterfaces
     MLIRIR
+    MLIRLLVMDialect
     MLIRLinalgDialect
+    MLIRMathDialect
     MLIRMemRefDialect
+    MLIRPass
+    MLIRSCFDialect
+    MLIRSideEffectInterfaces
     MLIRSupport
     MLIRTensorDialect
+    MLIRTransformUtils
+    MLIRVectorDialect
+    MLIRViewLikeInterface
 )
 
 # The plugin loads at runtime, so it has to find libLLVM/libMLIR without a wrapper script.
-if(LLVM_LIBRARY_DIRS)
+set(MIM_ASCEND_RPATH "${LLVM_LIBRARY_DIRS}")
+foreach(hint IN LISTS MIM_ASCEND_BISHENGIR_LIB_HINTS)
+    if(IS_DIRECTORY "${hint}")
+        list(APPEND MIM_ASCEND_RPATH "${hint}")
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES MIM_ASCEND_RPATH)
+if(MIM_ASCEND_RPATH)
     set_target_properties(mim_ascend PROPERTIES
-        BUILD_RPATH "${LLVM_LIBRARY_DIRS}"
-        INSTALL_RPATH "${LLVM_LIBRARY_DIRS}"
+        BUILD_RPATH "${MIM_ASCEND_RPATH}"
+        INSTALL_RPATH "${MIM_ASCEND_RPATH}"
     )
 endif()

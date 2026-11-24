@@ -4,7 +4,7 @@
 
 #include <mim/plugin.h>
 
-#include "mim/plug/ascend/hacc_dialect.h"
+#include "bishengir/Dialect/HACC/IR/HACC.h"
 
 namespace mim::plug::ascend {
 

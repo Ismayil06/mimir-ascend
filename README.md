@@ -10,6 +10,8 @@ extern lam _compile (): compile.Phase = ascend.emit_hivm;
 
 Both phases build their module with the MLIR C++ API and run the MLIR verifier over it before printing. Neither prints MLIR text by hand.
 
+HIVM and HACC come from the [AscendNPU-IR](https://gitcode.com/Ascend/AscendNPU-IR) submodule under `third_party/AscendNPU-IR`, linked as BiShengIR dialect libraries—not from a local TableGen subset.
+
 ## Files
 
 | File | Owns |
@@ -20,8 +22,7 @@ Both phases build their module with the MLIR C++ API and run the MLIR verifier o
 | `include/mim/plug/ascend/emit.h`, `src/mim/plug/ascend/emit.cpp` | What the two emitters share: `EmitPhase`, the HACC-annotated entry function, verification and printing. |
 | `src/mim/plug/ascend/hfusion.cpp` | `emit_hfusion`. Builds a Linalg-on-tensors module. |
 | `src/mim/plug/ascend/hivm.cpp` | `emit_hivm`. Builds an HIVM module with explicit GM/UB placement. |
-| `include/mim/plug/ascend/hivm_dialect.td`, `include/mim/plug/ascend/hacc_dialect.td` | TableGen definitions of the dialect subset this plugin constructs. |
-| `include/mim/plug/ascend/{hivm,hacc}_dialect.h`, `src/mim/plug/ascend/{hivm,hacc}_dialect.cpp` | The hand-written half of those dialects: includes of the generated code plus `initialize`. |
+| `third_party/AscendNPU-IR` | AscendNPU-IR submodule. Source of `bishengir/Dialect/{HIVM,HACC}` ODS and C++. |
 | `lit/` | FileCheck tests. They do not need CANN. |
 
 ## How a phase is reached
@@ -63,11 +64,9 @@ The HIVM kernel is void. Every tensor argument is a global-memory memref, and th
 
 `check` rejects a kernel whose unified-buffer footprint, `num_elems * 4 * buffers`, exceeds `-X ascend:ub`. The default, `ascend950_ub_bytes`, is `UB_SIZE` from the Ascend950PR_9579 target spec (`2031616`).
 
-## The local dialects
+## HIVM and HACC from AscendNPU-IR
 
-CANN ships `bishengir-compile` as a static binary and does not ship the HIVM C++ headers, so `hivm_dialect.td` and `hacc_dialect.td` define the slice of those dialects that this plugin constructs. They are print-compatible with AscendNPU-IR, not a copy of it: the names, mnemonics, enum case values and assembly formats mirror `bishengir/include/bishengir/Dialect/{HIVM,HACC}/IR/*.td`, but the vendor's optional operands and attributes (padding, atomics, eviction policy, core type, tensor results) are left out, because this plugin never sets them and a definition that accepted them would not be able to honour them.
-
-What the dialects give the emitters:
+The emitters include `bishengir/Dialect/HIVM/IR/HIVM.h` and `bishengir/Dialect/HACC/IR/HACC.h` and link `BiShengIRHIVMDialect` / `BiShengIRHACCDialect` (plus their BiShengIR closure). What this plugin constructs:
 
 ```text
 #hivm.address_space<gm>     AddressSpace::GM
@@ -78,23 +77,19 @@ hivm.hir.vadd  ins(lhs, rhs : ...) outs(dst : ...)
 #hacc.function_kind<DEVICE>
 ```
 
-`hacc.entry` is a plain unit attribute, so there is nothing to define for it; AscendNPU-IR does not model it as a dialect attribute either.
-
-Operand constraints are declarative. `HIVM_GMMemRef` and `HIVM_UBMemRef` are f32 memrefs in a fixed address space, and every op carries `SameOperandsShape` and `SameOperandsElementType`, so `mlir-tblgen` generates the verifier that used to be written by hand. A failure there is a bug in `build`: `analyze` should already have rejected a bad kernel.
+`hacc.entry` is a plain unit attribute; AscendNPU-IR does not model it as a dialect attribute either.
 
 ### Adding an operation
 
-1. Add a `def` to `hivm_dialect.td`. Another two-input, one-output vector instruction is one line, `def HIVM_VFooOp : HIVM_VecBinaryOp<"vfoo">`; a different operand shape needs its own class with an `arguments` list and an `assemblyFormat`.
-2. Teach `match_arith` (`kernel.cpp`) to recognise the MimIR axiom and `create_binary` (`hivm.cpp`) to create the op.
+1. Use (or extend) the op in AscendNPU-IR under `bishengir/include/bishengir/Dialect/HIVM/IR/`.
+2. Teach `match_arith` (`kernel.cpp`) to recognise the MimIR axiom and `create_binary` (`hivm.cpp`) to create the upstream op with its builder signature.
 3. Add a `lit` test for the new line, and a rejection test if the axiom is only partly supported.
-
-Registration is automatic: `HIVMDialect::initialize` adds whatever `GET_OP_LIST` expands to.
 
 A unary operation does not fit `Kernel::Node`, which has two operands. Give it its own node kind, or make the operand list variable.
 
 ### Adding an element type
 
-`shape_of` in `kernel.cpp` rejects anything that is not F32, and the `HIVM_MemRef` constraint in `hivm_dialect.td` requires `f32`. Both have to change together, along with `builder.getF32Type()` in the two emitters and `f32_bytes` in the unified-buffer budget.
+`shape_of` in `kernel.cpp` rejects anything that is not F32. Upstream load/store verify and vector op element-type constraints must still accept the type, and both emitters use `builder.getF32Type()` today; change those together with `f32_bytes` in the unified-buffer budget.
 
 ## Tests
 
@@ -109,8 +104,44 @@ python3 lit/lit build/lit -a --filter 'extra/ascend'
 
 ## Build
 
-The plugin needs MLIR 19, 20 or 21; CMake probes `/usr/lib/llvm-*/lib/cmake/mlir` and honours `MLIR_DIR`. Without a usable MLIR the plugin is skipped with a status message, and the `lit` tests under `extra/ascend/lit` then fail at `plugin ascend`. The upper bound is `linalg.elemwise_binary`, which MLIR 22 replaced with `linalg.elementwise`; `bishengir` is built on LLVM 19 and parses the older spelling, so following MLIR 22 here would break the HFusion comparison path rather than fix it. Everything else in the plugin, the TableGen dialects included, already compiles against MLIR 22.
+Clone with the AscendNPU-IR submodule:
 
-`mlir-tblgen` generates `<dialect>_{enums,dialect,attrs,ops}.{h,cpp}.inc` into the plugin's build directory; the `mim_ascend_hacc_inc` and `mim_ascend_hivm_inc` targets own that step. The plugin links `MLIRFuncDialect`, `MLIRLinalgDialect`, `MLIRMemRefDialect`, `MLIRTensorDialect`, `MLIRIR` and `MLIRSupport`, and its rpath includes the LLVM library directory so the shared LLVM resolves when `mim` loads the plugin.
+```sh
+git submodule update --init --recursive
+```
+
+The plugin needs MLIR 19, 20 or 21 and a BiShengIR build of that same LLVM major. CMake probes `/usr/lib/llvm-*/lib/cmake/mlir` and honours `MLIR_DIR`. Without a usable MLIR or BiShengIR the plugin is skipped with a status message, and the `lit` tests under `extra/ascend/lit` then fail at `plugin ascend`. The upper bound is `linalg.elemwise_binary`, which MLIR 22 replaced with `linalg.elementwise`; `bishengir` is built on LLVM 19 and parses the older spelling, so following MLIR 22 here would break the HFusion comparison path rather than fix it.
+
+Build BiShengIR from the submodule as an LLVM external project (dialect libraries only):
+
+```sh
+cmake -G Ninja \
+  -S third_party/AscendNPU-IR/third-party/llvm-project/llvm \
+  -B build-llvm \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_ENABLE_PROJECTS=mlir \
+  -DLLVM_EXTERNAL_PROJECTS=bishengir \
+  -DLLVM_EXTERNAL_BISHENGIR_SOURCE_DIR="$PWD/third_party/AscendNPU-IR" \
+  -DBISHENGIR_BUILD_STANDALONE_IR_ONLY=ON \
+  -DLLVM_INCLUDE_TESTS=OFF \
+  -DLLVM_TARGETS_TO_BUILD=Native \
+  -DLLVM_BSPUB_DAVINCI_BISHENGIR=ON \
+  -DBSPUB_DAVINCI_BISHENGIR=ON \
+  -DLLVM_BSPUB_DAVINCI_BISHENGIR_A5=ON \
+  -DLLVM_BSPUB_DAVINCI_BISHENGIR_A5_NPUIR=ON
+ninja -C build-llvm BiShengIRHIVMDialect BiShengIRHACCDialect
+```
+
+`STANDALONE_IR_ONLY` skips `bishengir-opt` / `hivmc`; leave `-DLLVM_INCLUDE_TESTS=OFF` so those tools are not still required by `check-bishengir`. The `BSPUB_DAVINCI_*` flags are required by Ascend’s LLVM fork (`mlir-config.h` / MemRef ODS); without them `MemRefOps.cpp` fails to compile.
+
+Configure MimIR with matching `MLIR_DIR` and point `BISHENGIR_DIR` at the BiShengIR build directory (`build-llvm/tools/bishengir`) or an install prefix that contains the generated headers and libraries:
+
+```sh
+cmake -S mimir -B build \
+  -DMLIR_DIR=/path/to/build-llvm/lib/cmake/mlir \
+  -DBISHENGIR_DIR=/path/to/build-llvm/tools/bishengir
+```
+
+The plugin links `BiShengIRHIVMDialect`, `BiShengIRHACCDialect`, and the BiShengIR libraries in their link closure, plus `MLIRFuncDialect`, `MLIRLinalgDialect`, `MLIRMemRefDialect`, `MLIRTensorDialect`, `MLIRArithDialect`, `MLIRMathDialect`, `MLIRDLTIDialect`, `MLIRIR` and `MLIRSupport`. Its rpath includes the LLVM and BiShengIR library directories so the shared LLVM resolves when `mim` loads the plugin.
 
 `bishengir-compile -enable-hivm-compile` parses the printed module and rewrites `hivm.hir.vadd` into library calls plus `set_flag` / `wait_flag`. On the CANN 9.1.0 image used while writing this, that link then fails with `undefined symbol: _mlir_ciface_vadd_1d_float`. The same error happens for a handwritten copy of the documented VecAdd kernel, so it is the bitcode link in that install, not a spelling bug in `build`.

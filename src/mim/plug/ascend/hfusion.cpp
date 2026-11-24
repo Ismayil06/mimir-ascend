@@ -1,11 +1,12 @@
+#include <mlir/Dialect/DLTI/DLTI.h>
 #include <mlir/Dialect/Linalg/IR/Linalg.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/MLIRContext.h>
 
-#include "mim/plug/ascend/ascend.h"
+#include "bishengir/Dialect/HACC/IR/HACC.h"
 
+#include "mim/plug/ascend/ascend.h"
 #include "mim/plug/ascend/emit.h"
-#include "mim/plug/ascend/hacc_dialect.h"
 
 namespace mim::plug::ascend {
 
@@ -29,7 +30,7 @@ private:
     Built build(const Kernel& kernel) override {
         auto ctx = mlir::MLIRContext();
         ctx.loadDialect<mlir::func::FuncDialect, mlir::linalg::LinalgDialect, mlir::tensor::TensorDialect,
-                        mlir::hacc::HACCDialect>();
+                        mlir::DLTIDialect, mlir::hacc::HACCDialect>();
 
         auto builder = mlir::OpBuilder(&ctx);
         auto loc     = builder.getUnknownLoc();

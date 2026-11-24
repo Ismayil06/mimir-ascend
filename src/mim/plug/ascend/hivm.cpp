@@ -2,16 +2,21 @@
 
 #include <limits>
 
+#include <mlir/Dialect/Arith/IR/Arith.h>
+#include <mlir/Dialect/DLTI/DLTI.h>
+#include <mlir/Dialect/Math/IR/Math.h>
 #include <mlir/Dialect/MemRef/IR/MemRef.h>
+#include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/MLIRContext.h>
 
 #include <mim/plugin.h>
 
-#include "mim/plug/ascend/ascend.h"
+#include "bishengir/Dialect/HACC/IR/HACC.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/MemRefExt/IR/MemRefExt.h"
 
+#include "mim/plug/ascend/ascend.h"
 #include "mim/plug/ascend/emit.h"
-#include "mim/plug/ascend/hacc_dialect.h"
-#include "mim/plug/ascend/hivm_dialect.h"
 
 namespace mim::plug::ascend {
 
@@ -61,11 +66,13 @@ void create_binary(mlir::OpBuilder& builder,
                    mlir::Value lhs,
                    mlir::Value rhs,
                    mlir::Value dst) {
+    auto src = mlir::ValueRange{lhs, rhs};
+    auto out = mlir::ValueRange{dst};
     switch (op) {
-        case BinOp::add: builder.create<mlir::hivm::VAddOp>(loc, lhs, rhs, dst); break;
-        case BinOp::sub: builder.create<mlir::hivm::VSubOp>(loc, lhs, rhs, dst); break;
-        case BinOp::mul: builder.create<mlir::hivm::VMulOp>(loc, lhs, rhs, dst); break;
-        case BinOp::div: builder.create<mlir::hivm::VDivOp>(loc, lhs, rhs, dst); break;
+        case BinOp::add: builder.create<mlir::hivm::VAddOp>(loc, mlir::TypeRange{}, src, out); break;
+        case BinOp::sub: builder.create<mlir::hivm::VSubOp>(loc, mlir::TypeRange{}, src, out); break;
+        case BinOp::mul: builder.create<mlir::hivm::VMulOp>(loc, mlir::TypeRange{}, src, out); break;
+        case BinOp::div: builder.create<mlir::hivm::VDivOp>(loc, mlir::TypeRange{}, src, out); break;
     }
 }
 
@@ -86,8 +93,10 @@ private:
 
     Built build(const Kernel& kernel) override {
         auto ctx = mlir::MLIRContext();
-        ctx.loadDialect<mlir::func::FuncDialect, mlir::memref::MemRefDialect, mlir::hivm::HIVMDialect,
-                        mlir::hacc::HACCDialect>();
+        ctx.loadDialect<mlir::func::FuncDialect, mlir::arith::ArithDialect, mlir::math::MathDialect,
+                        mlir::memref::MemRefDialect, mlir::tensor::TensorDialect, mlir::DLTIDialect,
+                        bishengir::memref_ext::MemRefExtDialect, mlir::hacc::HACCDialect,
+                        mlir::hivm::HIVMDialect>();
 
         auto builder = mlir::OpBuilder(&ctx);
         auto loc     = builder.getUnknownLoc();
@@ -111,7 +120,7 @@ private:
 
         for (auto param : loaded_params(kernel)) {
             auto alloc = builder.create<mlir::memref::AllocOp>(loc, ub);
-            builder.create<mlir::hivm::LoadOp>(loc, args[param], alloc);
+            builder.create<mlir::hivm::LoadOp>(loc, mlir::TypeRange{}, args[param], alloc);
             values[param] = alloc;
         }
 
@@ -122,7 +131,7 @@ private:
             values[kernel.node_id(i)] = alloc;
         }
 
-        builder.create<mlir::hivm::StoreOp>(loc, values[kernel.result], args.back());
+        builder.create<mlir::hivm::StoreOp>(loc, mlir::TypeRange{}, values[kernel.result], args.back());
         builder.create<mlir::func::ReturnOp>(loc);
         return print_verified(module);
     }
