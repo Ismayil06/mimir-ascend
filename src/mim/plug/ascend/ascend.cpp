@@ -3,7 +3,7 @@
 #include <mim/phase.h>
 #include <mim/plugin.h>
 
-#include "emit.h"
+#include "mim/plug/ascend/emit.h"
 
 namespace mim::plug::ascend {
 

@@ -9,9 +9,9 @@
 
 #include "mim/plug/ascend/ascend.h"
 
-#include "emit.h"
-#include "hacc_dialect.h"
-#include "hivm_dialect.h"
+#include "mim/plug/ascend/emit.h"
+#include "mim/plug/ascend/hacc_dialect.h"
+#include "mim/plug/ascend/hivm_dialect.h"
 
 namespace mim::plug::ascend {
 

@@ -1,10 +1,10 @@
-#include "emit.h"
+#include "mim/plug/ascend/emit.h"
 
 #include <mlir/IR/Diagnostics.h>
 
 #include <mim/plugin.h>
 
-#include "hacc_dialect.h"
+#include "mim/plug/ascend/hacc_dialect.h"
 
 namespace mim::plug::ascend {
 

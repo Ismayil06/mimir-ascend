@@ -42,7 +42,7 @@ include_directories(SYSTEM ${MLIR_INCLUDE_DIRS})
 function(mim_ascend_dialect dialect)
     cmake_parse_arguments(PARSE_ARGV 1 ARG "OPS" "" "")
 
-    set(LLVM_TARGET_DEFINITIONS "${dialect}_dialect.td")
+    set(LLVM_TARGET_DEFINITIONS "include/mim/plug/ascend/${dialect}_dialect.td")
     mlir_tablegen("${dialect}_enums.h.inc" -gen-enum-decls)
     mlir_tablegen("${dialect}_enums.cpp.inc" -gen-enum-defs)
     mlir_tablegen("${dialect}_dialect.h.inc" -gen-dialect-decls -dialect=${dialect})
@@ -62,13 +62,13 @@ mim_ascend_dialect(hivm OPS)
 
 add_mim_plugin(ascend
     SOURCES
-        ascend.cpp
-        emit.cpp
-        hacc_dialect.cpp
-        hfusion.cpp
-        hivm.cpp
-        hivm_dialect.cpp
-        kernel.cpp
+        src/mim/plug/ascend/ascend.cpp
+        src/mim/plug/ascend/emit.cpp
+        src/mim/plug/ascend/hacc_dialect.cpp
+        src/mim/plug/ascend/hfusion.cpp
+        src/mim/plug/ascend/hivm.cpp
+        src/mim/plug/ascend/hivm_dialect.cpp
+        src/mim/plug/ascend/kernel.cpp
 )
 
 add_dependencies(mim_ascend mim_ascend_hacc_inc mim_ascend_hivm_inc)

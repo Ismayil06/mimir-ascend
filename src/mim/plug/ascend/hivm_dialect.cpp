@@ -1,4 +1,4 @@
-#include "hivm_dialect.h"
+#include "mim/plug/ascend/hivm_dialect.h"
 
 #include <llvm/ADT/TypeSwitch.h>
 

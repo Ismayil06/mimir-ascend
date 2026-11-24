@@ -15,13 +15,13 @@ Both phases build their module with the MLIR C++ API and run the MLIR verifier o
 | File | Owns |
 | --- | --- |
 | `ascend.mim` | The two phase axioms. Bootstrap turns them into `build/include/mim/plug/ascend/autogen.h`. |
-| `ascend.cpp` | `mim_get_plugin`. Registers both phases and the `-X` arguments. No lowering. |
-| `kernel.h`, `kernel.cpp` | `analyze`: the MimIR world reduced to a `Kernel`, or a diagnostic. No MLIR. |
-| `emit.h`, `emit.cpp` | What the two emitters share: `EmitPhase`, the HACC-annotated entry function, verification and printing. |
-| `hfusion.cpp` | `emit_hfusion`. Builds a Linalg-on-tensors module. |
-| `hivm.cpp` | `emit_hivm`. Builds an HIVM module with explicit GM/UB placement. |
-| `hivm_dialect.td`, `hacc_dialect.td` | TableGen definitions of the dialect subset this plugin constructs. |
-| `hivm_dialect.*`, `hacc_dialect.*` | The hand-written half of those dialects: includes of the generated code plus `initialize`. |
+| `src/mim/plug/ascend/ascend.cpp` | `mim_get_plugin`. Registers both phases and the `-X` arguments. No lowering. |
+| `include/mim/plug/ascend/kernel.h`, `src/mim/plug/ascend/kernel.cpp` | `analyze`: the MimIR world reduced to a `Kernel`, or a diagnostic. No MLIR. |
+| `include/mim/plug/ascend/emit.h`, `src/mim/plug/ascend/emit.cpp` | What the two emitters share: `EmitPhase`, the HACC-annotated entry function, verification and printing. |
+| `src/mim/plug/ascend/hfusion.cpp` | `emit_hfusion`. Builds a Linalg-on-tensors module. |
+| `src/mim/plug/ascend/hivm.cpp` | `emit_hivm`. Builds an HIVM module with explicit GM/UB placement. |
+| `include/mim/plug/ascend/hivm_dialect.td`, `include/mim/plug/ascend/hacc_dialect.td` | TableGen definitions of the dialect subset this plugin constructs. |
+| `include/mim/plug/ascend/{hivm,hacc}_dialect.h`, `src/mim/plug/ascend/{hivm,hacc}_dialect.cpp` | The hand-written half of those dialects: includes of the generated code plus `initialize`. |
 | `lit/` | FileCheck tests. They do not need CANN. |
 
 ## How a phase is reached

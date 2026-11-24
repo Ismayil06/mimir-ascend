@@ -1,4 +1,4 @@
-#include "hacc_dialect.h"
+#include "mim/plug/ascend/hacc_dialect.h"
 
 #include <llvm/ADT/TypeSwitch.h>
 

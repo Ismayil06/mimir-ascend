@@ -8,7 +8,7 @@
 
 #include <mim/phase.h>
 
-#include "kernel.h"
+#include "mim/plug/ascend/kernel.h"
 
 namespace mim::plug::ascend {
 

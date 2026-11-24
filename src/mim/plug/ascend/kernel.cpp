@@ -1,4 +1,4 @@
-#include "kernel.h"
+#include "mim/plug/ascend/kernel.h"
 
 #include <cctype>
 
