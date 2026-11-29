@@ -145,3 +145,68 @@ cmake -S mimir -B build \
 The plugin links `BiShengIRHIVMDialect`, `BiShengIRHACCDialect`, and the BiShengIR libraries in their link closure, plus `MLIRFuncDialect`, `MLIRLinalgDialect`, `MLIRMemRefDialect`, `MLIRTensorDialect`, `MLIRArithDialect`, `MLIRMathDialect`, `MLIRDLTIDialect`, `MLIRIR` and `MLIRSupport`. Its rpath includes the LLVM and BiShengIR library directories so the shared LLVM resolves when `mim` loads the plugin.
 
 `bishengir-compile -enable-hivm-compile` parses the printed module and rewrites `hivm.hir.vadd` into library calls plus `set_flag` / `wait_flag`. On the CANN 9.1.0 image used while writing this, that link then fails with `undefined symbol: _mlir_ciface_vadd_1d_float`. The same error happens for a handwritten copy of the documented VecAdd kernel, so it is the bitcode link in that install, not a spelling bug in `build`.
+
+## Future work
+
+### Elementwise coverage (F16 / F32, unary and binary)
+
+Today `analyze` only accepts same-shape F32 `tensor.binary` of `math.arith` `{add,sub,mul,div}`. The next language surface is the **MimIR ∩ HIVM** intersection at mode `0`, with uniform **F16 or F32** element type per kernel:
+
+- **Binary:** `arith.rem` → `vmod`; `extrema.fmin` / `fmax` → `vmin` / `vmax`; `pow` → `vpow` (keep add/sub/mul/div). Reject `ieee754min` / `ieee754max` unless HIVM gains distinct ops.
+- **Unary** via `tensor.unary`: `abs`, `exp`/`exp2`, `log`/`log2`/`log10`, `rt.sq` (`vsqrt`), `tri.sin`/`cos`/`tan`/`tanh`/`atan`, `er.f` (`verf`). Reject `rt.cb`, other `tri.*`, `er.fc`, `gamma.*`, `round.*` (no matching HIVM floor/ceil/round/trunc), Bool-producing ops, and `math.conv`.
+- **Kernel IR:** replace the binary-only `Node` with an op enum that allows unary arity; record `f16`/`f32` on the kernel; size the UB budget with 2- or 4-byte elements (`math::isa_f` instead of an F32-only matcher).
+- **Emitters:** HIVM maps the full intersection; HFusion emits `linalg.elemwise_unary` / `elemwise_binary` only where `UnaryFn` / `BinaryFn` exist and `check`s reject HIVM-only ops.
+- **Tests:** lit for the new ops, at least one F16 path per phase, and rejects for unsupported axioms.
+
+### Higher-order scalar functions (closures / lambdas)
+
+`analyze` requires the scalar `app` of `tensor.binary` / `tensor.unary` to be a **known math axiom**. A user `Lam` (as in `lit/reject_hivm_closure.mim`) is rejected. HIVM emission wants a first-order elementwise DAG, not closures.
+
+**Axiom-only kernels do not need defunctionalization.** That becomes relevant only if the backend later accepts higher-order values as the scalar `app` (or richer `tensor.map`).
+
+| Goal | Need HO elimination? |
+| --- | --- |
+| Expand axiom coverage (F16/F32 unary/binary above) | No |
+| `tensor.binary (lam …) (a, b)` / `tensor.unary (lam …) x` | Yes |
+| Full `tensor.map` with capturing lambdas | Yes |
+| Stay on axiom-only kernels | No |
+
+Classic **defunctionalization** (Reynolds) replaces function values with a sum of tags + environments and one `apply` dispatch. That pays off when **many unknown closures** share one call site.
+
+For Ascend elementwise kernels the common case is a **single known lambda** at the `tensor.*` site. Prefer:
+
+1. **Specialize / inline** the lambda into the kernel (no free vars, or after it has been closed), then  
+2. Pattern-match the body down to axioms / `Kernel` nodes the emitters already understand.
+
+MimIR already has **typed closure conversion** in the `clos` plugin (`clos_conv_prep` → `clos_conv` → … → `lower_typed_clos` in the `opt` pipeline). That turns capturing `Lam`s into `(code, env)` pairs. It is related to, but not the same as, Reynolds defunctionalization, and it does not by itself turn a scalar `Lam` into `hivm.hir.vadd`.
+
+If lambda support is added later, a practical pipeline is:
+
+```text
+tensor.binary/unary (lam ...)
+  → optional clos.clos_conv (close captures) or reject free vars
+  → ascend: inline/specialize the scalar Lam
+  → match body as axiom / ElemOp DAG
+  → existing HIVM / HFusion emit
+```
+
+Reserve full Reynolds-style defunctionalization for a deliberate design that allows **first-class function values** and multiple escaping closures inside kernels—not the default Ascend elementwise path.
+
+### Build, CI, and dependency ergonomics
+
+- Document or script a one-command BiShengIR + MimIR configure (submodule init, BSPUB flags, `BISHENGIR_DIR`), and optionally a CI job that builds `mim_ascend` and runs `extra/ascend` lit.
+- Keep the AscendNPU-IR submodule pin explicit when bumping; re-run lit after Ascend moves (builder signatures and printer defaults can change).
+- Optional: cache or publish a prebuilt BiShengIR for the pinned commit so contributors are not forced through a full LLVM external-project build.
+- Optional: shrink the link closure if Ascend ships a smaller IR-only install than today’s `STANDALONE_IR_ONLY` dialect set.
+
+### Emitter and lit stability
+
+Upstream short builders can materialize defaults (`init_out_buffer = false`, empty `broadcast` / `transpose`, etc.). Prefer builder argument choices that keep printed lines stable; treat unexpected printer suffixes as emitter bugs, not FileCheck churn. Re-check lit when bumping AscendNPU-IR.
+
+### End-to-end Ascend compile
+
+`lit` does **not** need CANN. An optional later step is feeding printed HIVM modules to `bishengir-compile -enable-hivm-compile` (and a device run) once the vendor bitcode link is reliable. Until then, treat FileCheck of MLIR text as the supported regression surface; the `_mlir_ciface_vadd_1d_float` link failure noted above is outside this plugin.
+
+### Explicitly out of scope for now
+
+Integer / BF16 / F64 element types, vector–scalar broadcast as a separate node kind, comparisons that yield `Bool` tensors, `math.conv`, and teaching the emitters about HIVM ops that have no MimIR axiom twin (e.g. `vrelu` as a first-class MimIR form).
