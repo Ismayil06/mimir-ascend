@@ -1,5 +1,9 @@
 # The `ascend` plugin
 
+A third-party MimIR plugin: the repository is cloned into `extra/mimir-ascend` of a MimIR checkout and discovered at configure time by `mim_extra_plugins`, which keys off `extra/*/CMakeLists.txt`.
+The plugin target is `mim_ascend`, the annex is `ascend`, and the lit tests are staged as `extra/mimir-ascend/*.mim`.
+All relative paths below are relative to the plugin directory unless they start with `mimir/`.
+
 This plugin lowers one direct-style MimIR function to an MLIR module for AscendNPU-IR. A test picks the phase with `_compile`:
 
 ```mim
@@ -38,23 +42,27 @@ ascend.mim axiom
 
 ## `analyze` and `Kernel`
 
-`analyze` walks the body in post-order and returns a `Kernel`: a DAG of same-shape elementwise binaries over the parameters. Every value has an id. The first `num_params` ids are the parameters; the rest index `nodes`. A `Def` is entered into the id map on first use, so a shared subexpression becomes one node with two users.
+`analyze` walks the body in post-order and returns a `Kernel`: a DAG of same-shape elementwise unary and binary operations over the parameters, with one element type (`elem_bits`, 16 or 32) for the whole kernel. A `Node` holds an `Op` and one operand id per argument. Every value has an id. The first `num_params` ids are the parameters; the rest index `nodes`. A `Def` is entered into the id map on first use, so a shared subexpression becomes one node with two users.
 
 A kernel `add(a, b)` has two parameters, one `add` node, and `result` pointing at it. `((a + b) - a) * b / a` has two parameters and four nodes.
 
 ### What `analyze` accepts
 
 - One set, direct-style external `Lam` (not a continuation).
-- A non-empty parameter list. Every parameter and the result have the same static F32 shape. Rank is the nesting of `Arr`, so `«4; «4; F32»»` is `4x4xf32`.
-- A body that is a DAG of `tensor.binary` applied to `math.arith` `add`, `sub`, `mul`, or `div`, at mode `0`, with an F32 scalar type.
+- A non-empty parameter list. Every parameter and the result have the same static shape and the same element type, F16 or F32. Tensors are `tensor.Tensor r s T` with a literal rank of at least 1, so `tensor.Tensor 2 (4, 4) math.F32` is `4x4xf32`; plain arrays are rejected.
+- A body that is a DAG of
+  - `tensor.binary` applied to `math.arith` `add`, `sub`, `mul`, or `div`, and
+  - `tensor.unary` applied to `math.abs`, `math.exp.(exp, exp2, log, log2, log10)`, `math.rt.sq`, `math.tri.(sin, cos, tan, tanh, atan)`, or `math.er.f`,
 
-`tensor.binary` has four curried pieces: element types, the scalar function, the shape, and the operand tuple. `match_arith` looks only at the scalar function, which is `uncurry_args<4>()` index 1; the two tensor operands are index 3, projected into a pair.
+  each at mode `0` with an F16 or F32 scalar type.
+
+`tensor.binary` and `tensor.unary` both have four curried pieces: element types, the scalar function, the shape, and the operand (a pair for `binary`, one tensor for `unary`). `match_binary` and `match_unary` look only at the scalar function, which is `uncurry_args<4>()` index 1.
 
 Everything else is rejected with an `fe::throwf` diagnostic that names the offending `Def`. That happens before any MLIR object exists, which matters: the MLIR libraries are compiled without exception unwind tables, so an exception crossing an MLIR frame aborts. `EmitPhase::start` therefore runs `analyze`, then `check`, and only then `build`, which reports verifier output through `Built::error` instead of throwing.
 
 ## `emit_hfusion` (`hfusion.cpp`)
 
-One `func.func` over tensors that returns a tensor. Each node becomes a `tensor.empty` plus a `linalg.elemwise_binary` with the matching `#linalg.binary_fn`. No memory is allocated and neither GM nor UB is mentioned: this is the comparison path, and the vendor compiler is expected to fuse and schedule it.
+One `func.func` over tensors that returns a tensor. Each node becomes a `tensor.empty` plus a `linalg.elemwise_binary` with the matching `#linalg.binary_fn`, or, for a unary node, a `linalg.elemwise_unary` (`abs`, `exp`, `log`) or an `hfusion.elemwise_unary` (every other unary op). The split follows `bishengir`'s HFusion-to-HIVM conversion, which lowers only `exp`, `log`, `abs` and `negf` from `linalg.elemwise_unary`. No memory is allocated and neither GM nor UB is mentioned: this is the comparison path, and the vendor compiler is expected to fuse and schedule it.
 
 ## `emit_hivm` (`hivm.cpp`)
 
@@ -62,7 +70,7 @@ The HIVM kernel is void. Every tensor argument is a global-memory memref, and th
 
 `build` emits, in order, one `memref.alloc` plus `hivm.hir.load` per parameter the kernel actually reads, then one `memref.alloc` plus `hivm.hir.v*` per node, then one `hivm.hir.store` into the last argument. An unread parameter costs nothing.
 
-`check` rejects a kernel whose unified-buffer footprint, `num_elems * 4 * buffers`, exceeds `-X ascend:ub`. The default, `ascend950_ub_bytes`, is `UB_SIZE` from the Ascend950PR_9579 target spec (`2031616`).
+`check` rejects a kernel whose unified-buffer footprint, `num_elems * elem_bits / 8 * buffers`, exceeds `-X ascend:ub`. The default, `ascend950_ub_bytes`, is `UB_SIZE` from the Ascend950PR_9579 target spec (`2031616`).
 
 ## HIVM and HACC from AscendNPU-IR
 
@@ -73,7 +81,9 @@ The emitters include `bishengir/Dialect/HIVM/IR/HIVM.h` and `bishengir/Dialect/H
 #hivm.address_space<ub>     AddressSpace::UB
 hivm.hir.load  ins(...) outs(...)
 hivm.hir.store ins(...) outs(...)
-hivm.hir.vadd  ins(lhs, rhs : ...) outs(dst : ...)
+hivm.hir.vadd  ins(lhs, rhs : ...) outs(dst : ...)   also vsub, vmul, vdiv
+hivm.hir.vexp  ins(src : ...) outs(dst : ...)        also vabs, vexp2, vln, vlog2, vlog10, vsqrt,
+                                                     vsin, vcos, vtan, vtanh, vatan, verf
 #hacc.function_kind<DEVICE>
 ```
 
@@ -82,39 +92,62 @@ hivm.hir.vadd  ins(lhs, rhs : ...) outs(dst : ...)
 ### Adding an operation
 
 1. Use (or extend) the op in AscendNPU-IR under `bishengir/include/bishengir/Dialect/HIVM/IR/`.
-2. Teach `match_arith` (`kernel.cpp`) to recognise the MimIR axiom and `create_binary` (`hivm.cpp`) to create the upstream op with its builder signature.
+2. Add it to `Op` (`kernel.h`), teach `match_binary` or `match_unary` (`kernel.cpp`) to recognise the MimIR axiom, `create_op` (`hivm.cpp`) to create the HIVM op, and `hfusion.cpp` to pick a Linalg or HFusion function that `bishengir` lowers.
 3. Add a `lit` test for the new line, and a rejection test if the axiom is only partly supported.
-
-A unary operation does not fit `Kernel::Node`, which has two operands. Give it its own node kind, or make the operand list variable.
 
 ### Adding an element type
 
-`shape_of` in `kernel.cpp` rejects anything that is not F32. Upstream load/store verify and vector op element-type constraints must still accept the type, and both emitters use `builder.getF32Type()` today; change those together with `f32_bytes` in the unified-buffer budget.
+`desc_of` in `kernel.cpp` accepts F16 and F32. Another type has to pass the HIVM vector ops' element-type constraints, get an MLIR type in `elem_type` (`emit.h`), and be a whole number of bytes for the unified-buffer budget.
 
 ## Tests
 
-`lit/*.mim` runs `%mim %s -X ascend:o=-` and FileChecks the text or the diagnostic. `add.mim` and `mix.mim` are HFusion; the `*_hivm.mim` files are HIVM. Golden tests bind SSA names with FileCheck variables rather than spelling them out, because MLIR picks those names and has changed them between releases. `reject_hivm_ub.mim` passes `-X ascend:ub=191` so the test does not depend on the default capacity: two inputs and one result, 16 F32 elements, is 192 bytes.
+`lit/*.mim` runs `%mim %s -X ascend:o=-` and FileChecks the text or the diagnostic. `add.mim` and `mix.mim` are HFusion; the `*_hivm.mim` files are HIVM. Golden tests bind SSA names with FileCheck variables rather than spelling them out, because MLIR picks those names and has changed them between releases. `reject_hivm_ub.mim` passes `-X ascend:ub=191` so the test does not depend on the default capacity: two inputs and one result, 16 F32 elements, is 192 bytes; `reject_hivm_ub_f16.mim` is the same kernel at F16, 96 bytes. `unary.mim` and `unary_hivm.mim` chain all thirteen unary ops; `f16.mim` and `f16_hivm.mim` are the F16 goldens.
 
-After editing a test, stage it before trusting `lit`:
+lit executes the copies staged into `build/lit/tests/extra/mimir-ascend/`, not the working tree, so a test has to be re-staged after every edit.
+The commands below are run from the MimIR root (the `mimir` clone itself, e.g. `cd mimir`) — not from its parent and not from the plugin directory. `probe.sh` does the staging for you and accepts the path as it is spelled here:
+
+```sh
+cd lit && ../scripts/probe.sh extra/mimir-ascend/lit/add_hivm.mim
+```
+
+The whole plugin suite, staging included:
 
 ```sh
 cmake --build build --target mim_lit_tests
-python3 lit/lit build/lit -a --filter 'extra/ascend'
+lit/lit build/lit -a --filter 'extra/mimir-ascend'
 ```
+
+`lit/lit` needs the Python `lit` package on the interpreter it runs under (`pip install lit`); a BiShengIR build also leaves a usable one at `extra/mimir-ascend/build-llvm/bin/llvm-lit`, which takes the same arguments.
 
 ## Build
 
-Clone with the AscendNPU-IR submodule:
+### 1. Place the plugin in a MimIR checkout
+
+The plugin is built by MimIR's own build, so it needs a MimIR clone to live in.
+`extra/*` is git-ignored by MimIR, so the plugin is a plain clone there, not a submodule of MimIR, and it brings its own AscendNPU-IR submodule:
 
 ```sh
-git submodule update --init --recursive
+git clone --recursive git@github.com:mimir/mimir.git
+git clone https://github.com/Ismayil06/mimir-ascend.git mimir/extra/mimir-ascend
+git -C mimir/extra/mimir-ascend submodule update --init
+git -C mimir/extra/mimir-ascend/third_party/AscendNPU-IR submodule update --init third-party/llvm-project
 ```
 
-The plugin needs MLIR 19, 20 or 21 and a BiShengIR build of that same LLVM major. CMake probes `/usr/lib/llvm-*/lib/cmake/mlir` and honours `MLIR_DIR`. Without a usable MLIR or BiShengIR the plugin is skipped with a status message, and the `lit` tests under `extra/ascend/lit` then fail at `plugin ascend`. The upper bound is `linalg.elemwise_binary`, which MLIR 22 replaced with `linalg.elementwise`; `bishengir` is built on LLVM 19 and parses the older spelling, so following MLIR 22 here would break the HFusion comparison path rather than fix it.
+In an existing MimIR checkout, `git -C mimir submodule update --init --recursive` first: `BUILD_TESTING=ON` configures `submodules/fe/submodules/doctest`, so step 4 fails in `test/CMakeLists.txt` while MimIR's own submodules are empty, whatever this plugin does.
 
-Build BiShengIR from the submodule as an LLVM external project (dialect libraries only):
+Clone the plugin without `--recursive` and name `third-party/llvm-project` explicitly: AscendNPU-IR's other submodules are `torch-mlir` (2.2 GB, with a second LLVM checkout inside it) and `shmem`, and nothing here builds either.
+`third-party/llvm-project` is Ascend's LLVM fork at `llvmorg-19.1.7`, pinned with the MLIR changes already in it, so there is no patch step; `build-tools/apply_patches.sh` is for a plain upstream checkout and `build.sh --apply-patches` is deprecated.
+
+### 2. Dependencies
+
+The plugin needs MLIR 19, 20 or 21 and a BiShengIR build of that same LLVM major. CMake probes `/usr/lib/llvm-*/lib/cmake/mlir` and honours `MLIR_DIR`. Without a usable MLIR or BiShengIR the plugin is skipped with a status message, and the `lit` tests under `extra/mimir-ascend/lit` then fail at `plugin ascend`. The upper bound is `linalg.elemwise_binary`, which MLIR 22 replaced with `linalg.elementwise`; `bishengir` is built on LLVM 19 and parses the older spelling, so following MLIR 22 here would break the HFusion comparison path rather than fix it.
+
+### 3. Build BiShengIR
+
+Build it from the submodule as an LLVM external project (dialect libraries only), from the plugin directory:
 
 ```sh
+cd mimir/extra/mimir-ascend
 cmake -G Ninja \
   -S third_party/AscendNPU-IR/third-party/llvm-project/llvm \
   -B build-llvm \
@@ -129,18 +162,33 @@ cmake -G Ninja \
   -DBSPUB_DAVINCI_BISHENGIR=ON \
   -DLLVM_BSPUB_DAVINCI_BISHENGIR_A5=ON \
   -DLLVM_BSPUB_DAVINCI_BISHENGIR_A5_NPUIR=ON
-ninja -C build-llvm BiShengIRHIVMDialect BiShengIRHACCDialect
+ninja -C build-llvm BiShengIRHIVMDialect BiShengIRHACCDialect MLIRTensorUtils MLIRLLVMCommonConversion
 ```
+
+The two dialect targets pull in most of the MLIR libraries the plugin links, but not `MLIRTensorUtils` or `MLIRLLVMCommonConversion`, which the BiShengIR closure needs; CMake imports those as prebuilt libraries, so step 4 fails at link rather than building them for you.
 
 `STANDALONE_IR_ONLY` skips `bishengir-opt` / `hivmc`; leave `-DLLVM_INCLUDE_TESTS=OFF` so those tools are not still required by `check-bishengir`. The `BSPUB_DAVINCI_*` flags are required by Ascend’s LLVM fork (`mlir-config.h` / MemRef ODS); without them `MemRefOps.cpp` fails to compile.
 
-Configure MimIR with matching `MLIR_DIR` and point `BISHENGIR_DIR` at the BiShengIR build directory (`build-llvm/tools/bishengir`) or an install prefix that contains the generated headers and libraries:
+This is a plain LLVM configure with `bishengir` as an external project, so it does not go through `build-tools/build.sh`, and the `ninja` targets pull in only MLIR's share of LLVM rather than a full toolchain (about 1900 compile steps).
+It leaves the two directories step 4 needs: `build-llvm/lib/cmake/mlir` from the LLVM half and `build-llvm/tools/bishengir/bishengir/include` (the TableGen output `BISHENGIR_DIR` is probed for) from the external project.
+
+### 4. Configure and build MimIR
+
+Configure MimIR itself — there is no standalone build of this plugin — with matching `MLIR_DIR`, and point `BISHENGIR_DIR` at the BiShengIR build directory (`build-llvm/tools/bishengir`) or an install prefix that contains the generated headers and libraries.
+`--preset debug` configures into `build` (i.e. `mimir/build`) with `BUILD_TESTING=ON`, which is what the lit commands above assume. Step 3 left the shell in `mimir/extra/mimir-ascend`; go back up to the MimIR root first:
 
 ```sh
-cmake -S mimir -B build \
-  -DMLIR_DIR=/path/to/build-llvm/lib/cmake/mlir \
-  -DBISHENGIR_DIR=/path/to/build-llvm/tools/bishengir
+cd ../..
+ASCEND=$PWD/extra/mimir-ascend
+cmake --preset debug \
+  -DMLIR_DIR=$ASCEND/build-llvm/lib/cmake/mlir \
+  -DBISHENGIR_DIR=$ASCEND/build-llvm/tools/bishengir
+cmake --build build --target mim_ascend     # the plugin alone
+cmake --build build -j$(nproc)              # mim, all plugins, tests
 ```
+
+Configuration prints `MimIR ascend: …` and returns early whenever a dependency is missing, so check that line rather than looking for a build error; a configured plugin instead shows up as the `mim_ascend` target and `build/lib/mim/libmim_ascend.*`.
+Both `-D` values are cached, so later `cmake --build build` runs do not repeat them, but `cmake --preset debug` alone on a fresh build directory silently drops the plugin.
 
 The plugin links `BiShengIRHIVMDialect`, `BiShengIRHACCDialect`, and the BiShengIR libraries in their link closure, plus `MLIRFuncDialect`, `MLIRLinalgDialect`, `MLIRMemRefDialect`, `MLIRTensorDialect`, `MLIRArithDialect`, `MLIRMathDialect`, `MLIRDLTIDialect`, `MLIRIR` and `MLIRSupport`. Its rpath includes the LLVM and BiShengIR library directories so the shared LLVM resolves when `mim` loads the plugin.
 
@@ -148,15 +196,9 @@ The plugin links `BiShengIRHIVMDialect`, `BiShengIRHACCDialect`, and the BiSheng
 
 ## Future work
 
-### Elementwise coverage (F16 / F32, unary and binary)
+### Elementwise coverage (binary)
 
-Today `analyze` only accepts same-shape F32 `tensor.binary` of `math.arith` `{add,sub,mul,div}`. The next language surface is the **MimIR ∩ HIVM** intersection at mode `0`, with uniform **F16 or F32** element type per kernel:
-
-- **Binary:** `arith.rem` → `vmod`; `extrema.fmin` / `fmax` → `vmin` / `vmax`; `pow` → `vpow` (keep add/sub/mul/div). Reject `ieee754min` / `ieee754max` unless HIVM gains distinct ops.
-- **Unary** via `tensor.unary`: `abs`, `exp`/`exp2`, `log`/`log2`/`log10`, `rt.sq` (`vsqrt`), `tri.sin`/`cos`/`tan`/`tanh`/`atan`, `er.f` (`verf`). Reject `rt.cb`, other `tri.*`, `er.fc`, `gamma.*`, `round.*` (no matching HIVM floor/ceil/round/trunc), Bool-producing ops, and `math.conv`.
-- **Kernel IR:** replace the binary-only `Node` with an op enum that allows unary arity; record `f16`/`f32` on the kernel; size the UB budget with 2- or 4-byte elements (`math::isa_f` instead of an F32-only matcher).
-- **Emitters:** HIVM maps the full intersection; HFusion emits `linalg.elemwise_unary` / `elemwise_binary` only where `UnaryFn` / `BinaryFn` exist and `check`s reject HIVM-only ops.
-- **Tests:** lit for the new ops, at least one F16 path per phase, and rejects for unsupported axioms.
+F16/F32 kernels and the unary ops are done. The remaining binary part of the **MimIR ∩ HIVM** intersection at mode `0`: `arith.rem` → `vmod`; `extrema.fmin` / `fmax` → `vmin` / `vmax`; `pow` → `vpow`. Reject `ieee754min` / `ieee754max` unless HIVM gains distinct ops. `linalg.elemwise_binary` has `powf` and the signed `max`/`min`, but `bishengir` lowers only `add`, `sub`, `mul`, `div` and the integer `max`/`min` from it, so check which HFusion `BinaryFn` the vendor lowers before choosing a dialect.
 
 ### Higher-order scalar functions (closures / lambdas)
 
@@ -194,7 +236,7 @@ Reserve full Reynolds-style defunctionalization for a deliberate design that all
 
 ### Build, CI, and dependency ergonomics
 
-- Document or script a one-command BiShengIR + MimIR configure (submodule init, BSPUB flags, `BISHENGIR_DIR`), and optionally a CI job that builds `mim_ascend` and runs `extra/ascend` lit.
+- Document or script a one-command BiShengIR + MimIR configure (submodule init, BSPUB flags, `BISHENGIR_DIR`), and optionally a CI job that builds `mim_ascend` and runs the `extra/mimir-ascend` lit suite.
 - Keep the AscendNPU-IR submodule pin explicit when bumping; re-run lit after Ascend moves (builder signatures and printer defaults can change).
 - Optional: cache or publish a prebuilt BiShengIR for the pinned commit so contributors are not forced through a full LLVM external-project build.
 - Optional: shrink the link closure if Ascend ships a smaller IR-only install than today’s `STANDALONE_IR_ONLY` dialect set.

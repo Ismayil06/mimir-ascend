@@ -1,0 +1,21 @@
+// RUN: %mim %s -X ascend:o=- | %FileCheck %s
+
+plugin ascend;
+plugin math;
+plugin tensor;
+import compile;
+
+extern lam scale (a b: tensor.Tensor 2 (4, 8) math.F16): tensor.Tensor 2 (4, 8) math.F16 =
+    tensor.binary (math.arith.mul 0 @math.f16) (tensor.unary (math.exp.exp 0 @math.f16) a, b);
+
+extern lam _compile (): compile.Phase = ascend.emit_hfusion;
+
+// CHECK: module {
+// CHECK-NEXT: func.func @scale(%arg0: tensor<4x8xf16>, %arg1: tensor<4x8xf16>) -> tensor<4x8xf16> attributes {hacc.entry, hacc.function_kind = #hacc.function_kind<DEVICE>} {
+// CHECK-NEXT: [[E0:%[a-z0-9_]+]] = tensor.empty() : tensor<4x8xf16>
+// CHECK-NEXT: [[EXP:%[a-z0-9_]+]] = linalg.elemwise_unary {fun = #linalg.unary_fn<exp>} ins(%arg0 : tensor<4x8xf16>) outs([[E0]] : tensor<4x8xf16>) -> tensor<4x8xf16>
+// CHECK-NEXT: [[E1:%[a-z0-9_]+]] = tensor.empty() : tensor<4x8xf16>
+// CHECK-NEXT: [[MUL:%[a-z0-9_]+]] = linalg.elemwise_binary {fun = #linalg.binary_fn<mul>} ins([[EXP]], %arg1 : tensor<4x8xf16>, tensor<4x8xf16>) outs([[E1]] : tensor<4x8xf16>) -> tensor<4x8xf16>
+// CHECK-NEXT: return [[MUL]] : tensor<4x8xf16>
+// CHECK-NEXT: }
+// CHECK-NEXT: }

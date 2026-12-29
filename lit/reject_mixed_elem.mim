@@ -1,0 +1,13 @@
+// RUN: (! %mim %s -X ascend:o=- 2>&1) | %FileCheck %s
+
+plugin ascend;
+plugin math;
+plugin tensor;
+import compile;
+
+extern lam exp (a: tensor.Tensor 1 16 math.F32, b: tensor.Tensor 1 16 math.F16): tensor.Tensor 1 16 math.F32 =
+    tensor.unary (math.exp.exp 0 @math.f32) a;
+
+extern lam _compile (): compile.Phase = ascend.emit_hivm;
+
+// CHECK: error: ascend backend requires equal input and output tensor types

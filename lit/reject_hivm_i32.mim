@@ -9,9 +9,9 @@ use core.ops.u.w;
 
 lam scalar_add (a b: I32): I32 = a + b;
 
-extern lam add (a b: «16; I32»): «16; I32» =
+extern lam add (a b: tensor.Tensor 1 16 I32): tensor.Tensor 1 16 I32 =
     tensor.binary scalar_add (a, b);
 
 extern lam _compile (): compile.Phase = ascend.emit_hivm;
 
-// CHECK: error: ascend backend only supports F32 tensor elements
+// CHECK: error: ascend backend only supports F16 or F32 tensor elements

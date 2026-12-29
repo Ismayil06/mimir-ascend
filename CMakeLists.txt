@@ -121,13 +121,22 @@ add_mim_plugin(ascend
         src/mim/plug/ascend/kernel.cpp
 )
 
-target_include_directories(mim_ascend SYSTEM PRIVATE
+# Apple clang searches /usr/local/include before every -isystem directory, so SYSTEM here would let an unrelated LLVM installed there shadow these headers.
+target_include_directories(mim_ascend BEFORE PRIVATE
     "${MIM_ASCEND_BISHENGIR_SRC_INCLUDE}"
     "${MIM_ASCEND_BISHENGIR_GEN_INCLUDE}"
     ${MLIR_INCLUDE_DIRS}
+    # A build tree keeps the LLVM headers apart from the MLIR ones, so without this llvm/ADT/ArrayRef.h resolves against whatever LLVM sits in a default include directory.
+    ${LLVM_INCLUDE_DIRS}
 )
 separate_arguments(ASCEND_LLVM_DEFS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 target_compile_options(mim_ascend PRIVATE ${ASCEND_LLVM_DEFS})
+
+# These two fire thousands of times in MLIR's own headers, which -Wall -Wextra now sees because they are not included as SYSTEM.
+if(NOT MSVC)
+    target_compile_options(mim_ascend PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
+endif()
+
 target_link_libraries(mim_ascend PRIVATE
     ${MIM_ASCEND_BISHENGIR_FOUND_LIBS}
     MLIRArithDialect
@@ -138,6 +147,7 @@ target_link_libraries(mim_ascend PRIVATE
     MLIRFuncDialect
     MLIRFunctionInterfaces
     MLIRIR
+    MLIRLLVMCommonConversion
     MLIRLLVMDialect
     MLIRLinalgDialect
     MLIRMathDialect
@@ -147,6 +157,7 @@ target_link_libraries(mim_ascend PRIVATE
     MLIRSideEffectInterfaces
     MLIRSupport
     MLIRTensorDialect
+    MLIRTensorUtils
     MLIRTransformUtils
     MLIRVectorDialect
     MLIRViewLikeInterface

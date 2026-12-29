@@ -1,0 +1,13 @@
+// RUN: (! %mim %s -X ascend:o=- -X ascend:ub=95 2>&1) | %FileCheck %s
+
+plugin ascend;
+plugin math;
+plugin tensor;
+import compile;
+
+extern lam add (a b: tensor.Tensor 1 16 math.F16): tensor.Tensor 1 16 math.F16 =
+    tensor.binary (math.arith.add 0 @math.f16) (a, b);
+
+extern lam _compile (): compile.Phase = ascend.emit_hivm;
+
+// CHECK: error: ascend backend requires the kernel to fit in one unified-buffer allocation (95 bytes), but this kernel needs 96 bytes

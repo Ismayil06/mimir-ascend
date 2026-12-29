@@ -20,6 +20,18 @@ struct Built {
 
 inline llvm::ArrayRef<int64_t> dims(const Kernel& kernel) { return {kernel.shape.data(), kernel.shape.size()}; }
 
+inline mlir::FloatType elem_type(mlir::Builder& builder, const Kernel& kernel) {
+    return kernel.elem_bits == 16 ? mlir::FloatType(builder.getF16Type()) : mlir::FloatType(builder.getF32Type());
+}
+
+/// The values of @p node's operands.
+inline mlir::SmallVector<mlir::Value> operands(const Kernel::Node& node, llvm::ArrayRef<mlir::Value> values) {
+    auto res = mlir::SmallVector<mlir::Value>();
+    for (auto arg : node.args)
+        res.emplace_back(values[arg]);
+    return res;
+}
+
 /// A `func.func` carrying the HACC attributes that mark an Ascend device entry point.
 mlir::func::FuncOp create_entry(mlir::OpBuilder&, const Kernel&, mlir::FunctionType);
 

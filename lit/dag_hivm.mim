@@ -5,7 +5,7 @@ plugin math;
 plugin tensor;
 import compile;
 
-extern lam dag (a b: «16; math.F32»): «16; math.F32» =
+extern lam dag (a b: tensor.Tensor 1 16 math.F32): tensor.Tensor 1 16 math.F32 =
     tensor.binary (math.arith.mul 0 @math.f32) (
         tensor.binary (math.arith.add 0 @math.f32) (a, b),
         tensor.binary (math.arith.add 0 @math.f32) (a, b));

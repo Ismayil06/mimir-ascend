@@ -1,0 +1,13 @@
+// RUN: (! %mim %s -X ascend:o=- 2>&1) | %FileCheck %s
+
+plugin ascend;
+plugin math;
+plugin tensor;
+import compile;
+
+extern lam exp (a: tensor.Tensor 1 16 math.F64): tensor.Tensor 1 16 math.F64 =
+    tensor.unary (math.exp.exp 0 @math.f64) a;
+
+extern lam _compile (): compile.Phase = ascend.emit_hivm;
+
+// CHECK: error: ascend backend only supports F16 or F32 tensor elements

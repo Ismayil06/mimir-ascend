@@ -25,14 +25,12 @@ namespace {
 /// UB_SIZE of Ascend950PR_9579 (dav-c310), read from the bishengir target spec.
 constexpr uint64_t ascend950_ub_bytes = 2031616;
 
-constexpr uint64_t f32_bytes = 4;
-
 /// Parameters the kernel actually reads, in ascending order; each one needs its own GM to UB transfer.
 fe::Vector<size_t> loaded_params(const Kernel& kernel) {
     auto loaded = fe::Vector<bool>(kernel.num_params, false);
     for (const auto& node : kernel.nodes) {
-        if (kernel.is_param(node.lhs)) loaded[node.lhs] = true;
-        if (kernel.is_param(node.rhs)) loaded[node.rhs] = true;
+        for (auto arg : node.args)
+            if (kernel.is_param(arg)) loaded[arg] = true;
     }
     if (kernel.is_param(kernel.result)) loaded[kernel.result] = true;
 
@@ -45,11 +43,12 @@ fe::Vector<size_t> loaded_params(const Kernel& kernel) {
 /// Every loaded parameter and every intermediate result is one `memref.alloc` in the unified buffer.
 uint64_t ub_bytes(const Kernel& kernel) {
     auto elems   = kernel.num_elems();
+    auto bytes   = kernel.elem_bits / 8;
     auto buffers = static_cast<uint64_t>(loaded_params(kernel).size() + kernel.nodes.size());
     if (elems == 0 || buffers == 0) return 0;
-    if (buffers > std::numeric_limits<uint64_t>::max() / elems / f32_bytes)
+    if (buffers > std::numeric_limits<uint64_t>::max() / elems / bytes)
         fe::throwf("ascend backend tensor is too large for the unified buffer");
-    return elems * f32_bytes * buffers;
+    return elems * bytes * buffers;
 }
 
 uint64_t parse_ub(std::string_view raw) {
@@ -60,20 +59,33 @@ uint64_t parse_ub(std::string_view raw) {
     return value;
 }
 
-void create_binary(mlir::OpBuilder& builder,
-                   mlir::Location loc,
-                   BinOp op,
-                   mlir::Value lhs,
-                   mlir::Value rhs,
-                   mlir::Value dst) {
-    auto src = mlir::ValueRange{lhs, rhs};
-    auto out = mlir::ValueRange{dst};
+template<class O>
+void create(mlir::OpBuilder& builder, mlir::Location loc, mlir::ValueRange src, mlir::Value dst) {
+    builder.create<O>(loc, mlir::TypeRange{}, src, mlir::ValueRange(dst));
+}
+
+void create_op(mlir::OpBuilder& builder, mlir::Location loc, Op op, mlir::ValueRange src, mlir::Value dst) {
+    using namespace mlir::hivm;
     switch (op) {
-        case BinOp::add: builder.create<mlir::hivm::VAddOp>(loc, mlir::TypeRange{}, src, out); break;
-        case BinOp::sub: builder.create<mlir::hivm::VSubOp>(loc, mlir::TypeRange{}, src, out); break;
-        case BinOp::mul: builder.create<mlir::hivm::VMulOp>(loc, mlir::TypeRange{}, src, out); break;
-        case BinOp::div: builder.create<mlir::hivm::VDivOp>(loc, mlir::TypeRange{}, src, out); break;
+        case Op::add: return create<VAddOp>(builder, loc, src, dst);
+        case Op::sub: return create<VSubOp>(builder, loc, src, dst);
+        case Op::mul: return create<VMulOp>(builder, loc, src, dst);
+        case Op::div: return create<VDivOp>(builder, loc, src, dst);
+        case Op::abs: return create<VAbsOp>(builder, loc, src, dst);
+        case Op::exp: return create<VExpOp>(builder, loc, src, dst);
+        case Op::exp2: return create<VExp2Op>(builder, loc, src, dst);
+        case Op::log: return create<VLnOp>(builder, loc, src, dst);
+        case Op::log2: return create<VLog2Op>(builder, loc, src, dst);
+        case Op::log10: return create<VLog10Op>(builder, loc, src, dst);
+        case Op::sqrt: return create<VSqrtOp>(builder, loc, src, dst);
+        case Op::sin: return create<VSinOp>(builder, loc, src, dst);
+        case Op::cos: return create<VCosOp>(builder, loc, src, dst);
+        case Op::tan: return create<VTanOp>(builder, loc, src, dst);
+        case Op::tanh: return create<VTanhOp>(builder, loc, src, dst);
+        case Op::atan: return create<VAtanOp>(builder, loc, src, dst);
+        case Op::erf: return create<VErfOp>(builder, loc, src, dst);
     }
+    llvm_unreachable("operation");
 }
 
 class EmitHIVM : public EmitPhase {
@@ -104,7 +116,7 @@ private:
         builder.setInsertionPointToEnd(module.getBody());
 
         auto memref = [&](mlir::hivm::AddressSpace space) {
-            return mlir::MemRefType::get(dims(kernel), builder.getF32Type(), mlir::AffineMap(),
+            return mlir::MemRefType::get(dims(kernel), elem_type(builder, kernel), mlir::AffineMap(),
                                          mlir::hivm::AddressSpaceAttr::get(&ctx, space));
         };
         auto gm = memref(mlir::hivm::AddressSpace::GM);
@@ -127,7 +139,7 @@ private:
         for (size_t i = 0, e = kernel.nodes.size(); i != e; ++i) {
             auto& node = kernel.nodes[i];
             auto alloc = builder.create<mlir::memref::AllocOp>(loc, ub);
-            create_binary(builder, loc, node.op, values[node.lhs], values[node.rhs], alloc);
+            create_op(builder, loc, node.op, operands(node, values), alloc);
             values[kernel.node_id(i)] = alloc;
         }
 

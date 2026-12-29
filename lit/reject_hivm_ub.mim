@@ -5,7 +5,7 @@ plugin math;
 plugin tensor;
 import compile;
 
-extern lam add (a b: «16; math.F32»): «16; math.F32» =
+extern lam add (a b: tensor.Tensor 1 16 math.F32): tensor.Tensor 1 16 math.F32 =
     tensor.binary (math.arith.add 0 @math.f32) (a, b);
 
 extern lam _compile (): compile.Phase = ascend.emit_hivm;

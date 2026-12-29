@@ -40,37 +40,86 @@ std::string symbol_of(Lam* lam) {
     return std::string(name);
 }
 
-fe::Vector<int64_t> shape_of(const Def* type) {
+struct TensorDesc {
+    fe::Vector<int64_t> shape;
+    uint64_t elem_bits;
+
+    bool operator==(const TensorDesc&) const = default;
+};
+
+TensorDesc desc_of(const Def* type) {
+    auto tensor = tensor::TensorType::isa(type);
+    if (!tensor) fe::throwf("ascend backend expected a tensor type, but got `{}`", type);
+
+    auto rank = Lit::isa<nat_t>(tensor->r);
+    if (!rank) fe::throwf("ascend backend requires a static tensor rank, but got `{}`", tensor->r);
+    if (*rank == 0) fe::throwf("ascend backend does not support rank-0 tensors, but got `{}`", type);
+
     auto shape = fe::Vector<int64_t>();
-    while (auto arr = type->isa<Arr>()) {
-        auto extent = Lit::isa<nat_t>(arr->arity());
-        if (!extent) fe::throwf("ascend backend requires static tensor extents, but got `{}`", arr->arity());
+    for (auto dim : tensor->s->projs(*rank)) {
+        auto extent = Lit::isa<nat_t>(dim);
+        if (!extent) fe::throwf("ascend backend requires static tensor extents, but got `{}`", dim);
         if (*extent > static_cast<nat_t>(std::numeric_limits<int64_t>::max()))
             fe::throwf("ascend backend tensor extent `{}` is too large", *extent);
         shape.emplace_back(static_cast<int64_t>(*extent));
-        type = arr->body();
     }
 
-    if (shape.empty()) fe::throwf("ascend backend expected a tensor type, but got `{}`", type);
-    if (!math::match_f32(type)) fe::throwf("ascend backend only supports F32 tensor elements, but got `{}`", type);
-    return shape;
+    auto bits = math::isa_f(tensor->T);
+    if (bits != 16 && bits != 32)
+        fe::throwf("ascend backend only supports F16 or F32 tensor elements, but got `{}`", tensor->T);
+    return {std::move(shape), *bits};
 }
 
-/// `tensor.binary` curries element types, the scalar function, the shape, and the operands; only the function matters.
-std::optional<BinOp> match_arith(const Def* def) {
-    auto op = std::optional<BinOp>();
-    if (Axm::isa<math::arith, 1>(math::arith::add, def))
-        op = BinOp::add;
-    else if (Axm::isa<math::arith, 1>(math::arith::sub, def))
-        op = BinOp::sub;
-    else if (Axm::isa<math::arith, 1>(math::arith::mul, def))
-        op = BinOp::mul;
-    else if (Axm::isa<math::arith, 1>(math::arith::div, def))
-        op = BinOp::div;
-    if (!op) return {};
-
+/// The math axioms here curry the mode, then the precision; only mode `0` maps to the Ascend ops.
+bool is_mode0_f16_or_f32(const Def* def) {
     auto args = App::uncurry_args<2>(def);
-    if (Lit::isa(args[0]) != 0 || !math::match_f32(def->type()->as<Pi>()->codom())) return {};
+    auto bits = math::isa_f(def->type()->as<Pi>()->codom());
+    return Lit::isa(args[0]) == 0 && (bits == 16 || bits == 32);
+}
+
+std::optional<Op> match_binary(const Def* def) {
+    auto op = std::optional<Op>();
+    if (Axm::isa<math::arith, 1>(math::arith::add, def))
+        op = Op::add;
+    else if (Axm::isa<math::arith, 1>(math::arith::sub, def))
+        op = Op::sub;
+    else if (Axm::isa<math::arith, 1>(math::arith::mul, def))
+        op = Op::mul;
+    else if (Axm::isa<math::arith, 1>(math::arith::div, def))
+        op = Op::div;
+    if (!op || !is_mode0_f16_or_f32(def)) return {};
+    return op;
+}
+
+std::optional<Op> match_unary(const Def* def) {
+    auto op = std::optional<Op>();
+    if (Axm::isa<math::abs, 1>(def))
+        op = Op::abs;
+    else if (Axm::isa<math::exp, 1>(math::exp::exp, def))
+        op = Op::exp;
+    else if (Axm::isa<math::exp, 1>(math::exp::exp2, def))
+        op = Op::exp2;
+    else if (Axm::isa<math::exp, 1>(math::exp::log, def))
+        op = Op::log;
+    else if (Axm::isa<math::exp, 1>(math::exp::log2, def))
+        op = Op::log2;
+    else if (Axm::isa<math::exp, 1>(math::exp::log10, def))
+        op = Op::log10;
+    else if (Axm::isa<math::rt, 1>(math::rt::sq, def))
+        op = Op::sqrt;
+    else if (Axm::isa<math::tri, 1>(math::tri::sin, def))
+        op = Op::sin;
+    else if (Axm::isa<math::tri, 1>(math::tri::cos, def))
+        op = Op::cos;
+    else if (Axm::isa<math::tri, 1>(math::tri::tan, def))
+        op = Op::tan;
+    else if (Axm::isa<math::tri, 1>(math::tri::tanh, def))
+        op = Op::tanh;
+    else if (Axm::isa<math::tri, 1>(math::tri::atan, def))
+        op = Op::atan;
+    else if (Axm::isa<math::er, 1>(math::er::f, def))
+        op = Op::erf;
+    if (!op || !is_mode0_f16_or_f32(def)) return {};
     return op;
 }
 
@@ -80,14 +129,16 @@ public:
         : entry_(entry_of(world)) {}
 
     Kernel run() {
-        kernel_.name  = symbol_of(entry_);
-        kernel_.shape = shape_of(entry_->codom());
+        auto [shape, elem_bits] = desc_of(entry_->codom());
+        kernel_.name            = symbol_of(entry_);
+        kernel_.shape           = std::move(shape);
+        kernel_.elem_bits       = elem_bits;
 
         auto n = entry_->num_vars();
         if (n == 0) fe::throwf("ascend backend requires at least one tensor parameter");
         for (size_t i = 0; i != n; ++i) {
             auto var = entry_->var(n, i);
-            require_shape(var->type());
+            require_type(var->type());
             ids_.emplace(var, i);
         }
 
@@ -97,31 +148,39 @@ public:
     }
 
 private:
-    void require_shape(const Def* type) const {
-        if (shape_of(type) != kernel_.shape) fe::throwf("ascend backend requires equal input and output tensor types");
+    void require_type(const Def* type) const {
+        if (desc_of(type) != TensorDesc{kernel_.shape, kernel_.elem_bits})
+            fe::throwf("ascend backend requires equal input and output tensor types");
     }
 
     size_t lower(const Def* def) {
         if (auto i = ids_.find(def); i != ids_.end()) return i->second;
 
-        auto binary = Axm::isa<tensor::binary>(def);
-        if (!binary) fe::throwf("ascend backend does not support value `{}`", def);
+        auto node = Kernel::Node();
+        if (auto binary = Axm::isa<tensor::binary>(def)) {
+            auto operands = binary->uncurry_args<4>();
+            auto op       = match_binary(operands[1]);
+            if (!op)
+                fe::throwf("ascend backend only supports tensor.binary of F16 or F32 math.arith add, sub, mul, or div, "
+                           "but got `{}`",
+                           operands[1]);
+            auto [lhs, rhs] = operands[3]->projs<2>();
+            node            = {*op, {lower(lhs), lower(rhs)}};
+        } else if (auto unary = Axm::isa<tensor::unary>(def)) {
+            auto operands = unary->uncurry_args<4>();
+            auto op       = match_unary(operands[1]);
+            if (!op)
+                fe::throwf("ascend backend only supports tensor.unary of F16 or F32 math abs, exp.(exp, exp2, log, "
+                           "log2, log10), rt.sq, tri.(sin, cos, tan, tanh, atan), or er.f, but got `{}`",
+                           operands[1]);
+            node = {*op, {lower(operands[3])}};
+        } else {
+            fe::throwf("ascend backend does not support value `{}`", def);
+        }
 
-        auto operands = binary->uncurry_args<4>();
-        auto op       = match_arith(operands[1]);
-        if (!op)
-            fe::throwf(
-                "ascend backend only supports tensor.binary of F32 math.arith add, sub, mul, or div, but got `{}`",
-                operands[1]);
-
-        require_shape(def->type());
-        auto [lhs, rhs] = operands[3]->projs<2>();
-        require_shape(lhs->type());
-        require_shape(rhs->type());
-
-        auto node = Kernel::Node{*op, lower(lhs), lower(rhs)};
-        auto id   = kernel_.node_id(kernel_.nodes.size());
-        kernel_.nodes.emplace_back(node);
+        require_type(def->type());
+        auto id = kernel_.node_id(kernel_.nodes.size());
+        kernel_.nodes.emplace_back(std::move(node));
         ids_.emplace(def, id);
         return id;
     }

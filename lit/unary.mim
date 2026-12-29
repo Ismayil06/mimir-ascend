@@ -1,0 +1,41 @@
+// RUN: %mim %s -X ascend:o=- | %FileCheck %s
+
+plugin ascend;
+plugin math;
+plugin tensor;
+import compile;
+
+extern lam chain (a b: tensor.Tensor 1 16 math.F32): tensor.Tensor 1 16 math.F32 =
+    let x = tensor.unary (math.abs 0 @math.f32) a;
+    let x = tensor.unary (math.exp.exp 0 @math.f32) x;
+    let x = tensor.unary (math.exp.exp2 0 @math.f32) x;
+    let x = tensor.unary (math.exp.log 0 @math.f32) x;
+    let x = tensor.unary (math.exp.log2 0 @math.f32) x;
+    let x = tensor.unary (math.exp.log10 0 @math.f32) x;
+    let x = tensor.unary (math.rt.sq 0 @math.f32) x;
+    let x = tensor.unary (math.tri.sin 0 @math.f32) x;
+    let x = tensor.unary (math.tri.cos 0 @math.f32) x;
+    let x = tensor.unary (math.tri.tan 0 @math.f32) x;
+    let x = tensor.unary (math.tri.tanh 0 @math.f32) x;
+    let x = tensor.unary (math.tri.atan 0 @math.f32) x;
+    let x = tensor.unary (math.er.f 0 @math.f32) x;
+    tensor.binary (math.arith.add 0 @math.f32) (x, b);
+
+extern lam _compile (): compile.Phase = ascend.emit_hfusion;
+
+// The functions bishengir lowers from Linalg stay Linalg; the others are HFusion.
+// CHECK: [[V0:%[a-z0-9_]+]] = linalg.elemwise_unary {fun = #linalg.unary_fn<abs>} ins(%arg0 : tensor<16xf32>)
+// CHECK: [[V1:%[a-z0-9_]+]] = linalg.elemwise_unary {fun = #linalg.unary_fn<exp>} ins([[V0]] : tensor<16xf32>)
+// CHECK: [[V2:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<exp2>} ins([[V1]] : tensor<16xf32>)
+// CHECK: [[V3:%[a-z0-9_]+]] = linalg.elemwise_unary {fun = #linalg.unary_fn<log>} ins([[V2]] : tensor<16xf32>)
+// CHECK: [[V4:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<log2>} ins([[V3]] : tensor<16xf32>)
+// CHECK: [[V5:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<log10>} ins([[V4]] : tensor<16xf32>)
+// CHECK: [[V6:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<sqrt>} ins([[V5]] : tensor<16xf32>)
+// CHECK: [[V7:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<sin>} ins([[V6]] : tensor<16xf32>)
+// CHECK: [[V8:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<cos>} ins([[V7]] : tensor<16xf32>)
+// CHECK: [[V9:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<tan>} ins([[V8]] : tensor<16xf32>)
+// CHECK: [[V10:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<tanh>} ins([[V9]] : tensor<16xf32>)
+// CHECK: [[V11:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<atan>} ins([[V10]] : tensor<16xf32>)
+// CHECK: [[V12:%[a-z0-9_]+]] = hfusion.elemwise_unary {fun = #hfusion.unary_fn<erf>} ins([[V11]] : tensor<16xf32>)
+// CHECK: [[SUM:%[a-z0-9_]+]] = linalg.elemwise_binary {fun = #linalg.binary_fn<add>} ins([[V12]], %arg1 :
+// CHECK: return [[SUM]]

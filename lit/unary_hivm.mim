@@ -1,0 +1,41 @@
+// RUN: %mim %s -X ascend:o=- | %FileCheck %s
+
+plugin ascend;
+plugin math;
+plugin tensor;
+import compile;
+
+extern lam chain (a b: tensor.Tensor 1 16 math.F32): tensor.Tensor 1 16 math.F32 =
+    let x = tensor.unary (math.abs 0 @math.f32) a;
+    let x = tensor.unary (math.exp.exp 0 @math.f32) x;
+    let x = tensor.unary (math.exp.exp2 0 @math.f32) x;
+    let x = tensor.unary (math.exp.log 0 @math.f32) x;
+    let x = tensor.unary (math.exp.log2 0 @math.f32) x;
+    let x = tensor.unary (math.exp.log10 0 @math.f32) x;
+    let x = tensor.unary (math.rt.sq 0 @math.f32) x;
+    let x = tensor.unary (math.tri.sin 0 @math.f32) x;
+    let x = tensor.unary (math.tri.cos 0 @math.f32) x;
+    let x = tensor.unary (math.tri.tan 0 @math.f32) x;
+    let x = tensor.unary (math.tri.tanh 0 @math.f32) x;
+    let x = tensor.unary (math.tri.atan 0 @math.f32) x;
+    let x = tensor.unary (math.er.f 0 @math.f32) x;
+    tensor.binary (math.arith.add 0 @math.f32) (x, b);
+
+extern lam _compile (): compile.Phase = ascend.emit_hivm;
+
+// CHECK-COUNT-2: hivm.hir.load
+// CHECK: hivm.hir.vabs ins({{.*}} : memref<16xf32, #hivm.address_space<ub>>) outs([[V0:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vexp ins([[V0]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V1:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vexp2 ins([[V1]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V2:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vln ins([[V2]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V3:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vlog2 ins([[V3]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V4:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vlog10 ins([[V4]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V5:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vsqrt ins([[V5]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V6:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vsin ins([[V6]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V7:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vcos ins([[V7]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V8:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vtan ins([[V8]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V9:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vtanh ins([[V9]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V10:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vatan ins([[V10]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V11:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.verf ins([[V11]] : memref<16xf32, #hivm.address_space<ub>>) outs([[V12:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.vadd ins([[V12]], {{.*}}) outs([[SUM:%[a-z0-9_]+]] :
+// CHECK: hivm.hir.store ins([[SUM]] :
