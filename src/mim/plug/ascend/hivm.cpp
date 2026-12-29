@@ -2,6 +2,9 @@
 
 #include <limits>
 
+#include <bishengir/Dialect/HACC/IR/HACC.h>
+#include <bishengir/Dialect/HIVM/IR/HIVM.h>
+#include <bishengir/Dialect/MemRefExt/IR/MemRefExt.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/DLTI/DLTI.h>
 #include <mlir/Dialect/Math/IR/Math.h>
@@ -10,10 +13,6 @@
 #include <mlir/IR/MLIRContext.h>
 
 #include <mim/plugin.h>
-
-#include "bishengir/Dialect/HACC/IR/HACC.h"
-#include "bishengir/Dialect/HIVM/IR/HIVM.h"
-#include "bishengir/Dialect/MemRefExt/IR/MemRefExt.h"
 
 #include "mim/plug/ascend/ascend.h"
 #include "mim/plug/ascend/emit.h"
@@ -107,8 +106,7 @@ private:
         auto ctx = mlir::MLIRContext();
         ctx.loadDialect<mlir::func::FuncDialect, mlir::arith::ArithDialect, mlir::math::MathDialect,
                         mlir::memref::MemRefDialect, mlir::tensor::TensorDialect, mlir::DLTIDialect,
-                        bishengir::memref_ext::MemRefExtDialect, mlir::hacc::HACCDialect,
-                        mlir::hivm::HIVMDialect>();
+                        bishengir::memref_ext::MemRefExtDialect, mlir::hacc::HACCDialect, mlir::hivm::HIVMDialect>();
 
         auto builder = mlir::OpBuilder(&ctx);
         auto loc     = builder.getUnknownLoc();

@@ -1,0 +1,259 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Only PR runs are superseded; a cancelled push to main would also discard a BiShengIR build before it is cached.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The plugin builds inside a MimIR checkout and tracks its API, so pin the commit it was last verified against.
+  # The Dockerfile's MIMIR_REF and ASCENDNPU_IR_REF defaults pin the same commits; change them together.
+  MIMIR_REPOSITORY: mimir/mimir
+  MIMIR_REF: 298bf2f643930f609491100cb31f895de6cca83c
+  # Must match MimIR's .pre-commit-config.yaml.
+  CLANG_FORMAT_VERSION: 22.1.8
+  LLVM_VERSION: 22
+  # Bump to rebuild BiShengIR when its configure flags below change.
+  BISHENGIR_CACHE_REVISION: 2
+  # Every job places the plugin here: the BiShengIR build tree records absolute paths, so producer and consumer must agree.
+  PLUGIN_DIR: mimir/extra/mimir-ascend
+  # MLIR's build-tree CMake package points back into these source directories, so they travel with the build.
+  # actions/cache keys an entry on its paths too, so lookup, save and restore must all use this one list.
+  BISHENGIR_CACHE_PATHS: |
+    mimir/extra/mimir-ascend/build-llvm
+    mimir/extra/mimir-ascend/third_party/AscendNPU-IR/bishengir/include
+    mimir/extra/mimir-ascend/third_party/AscendNPU-IR/third-party/llvm-project/llvm/include
+    mimir/extra/mimir-ascend/third_party/AscendNPU-IR/third-party/llvm-project/llvm/cmake
+    mimir/extra/mimir-ascend/third_party/AscendNPU-IR/third-party/llvm-project/mlir/include
+    mimir/extra/mimir-ascend/third_party/AscendNPU-IR/third-party/llvm-project/mlir/cmake
+
+# An explicit bash shell adds pipefail, so `cmake ... | tee` still fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  format:
+    name: clang-format
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+
+    steps:
+      # The plugin has no .clang-format of its own; it inherits MimIR's from the directory above extra/.
+      - name: Fetch MimIR's .clang-format
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.MIMIR_REPOSITORY }}
+          ref: ${{ env.MIMIR_REF }}
+          path: mimir
+          sparse-checkout: .clang-format
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Checkout plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ${{ env.PLUGIN_DIR }}
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install clang-format
+        run: pip install "clang-format==${CLANG_FORMAT_VERSION}"
+
+      - name: Check formatting
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: git ls-files -z '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' | xargs -0 -r clang-format --dry-run --Werror
+
+  bishengir:
+    name: BiShengIR + MLIR
+    runs-on: ubuntu-26.04
+    # A cold build is about 1900 compile steps of Ascend's LLVM 19 fork.
+    timeout-minutes: 300
+    outputs:
+      cache-key: ${{ steps.key.outputs.key }}
+
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ${{ env.PLUGIN_DIR }}
+          persist-credentials: false
+
+      # The submodule commit pins AscendNPU-IR and, through it, Ascend's llvm-project fork.
+      - name: Compute cache key
+        id: key
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: |
+          sha=$(git ls-tree HEAD third_party/AscendNPU-IR | awk '{print $3}')
+          test -n "$sha"
+          echo "key=bishengir-${ImageOS}-clang${LLVM_VERSION}-${sha}-r${BISHENGIR_CACHE_REVISION}" >> "$GITHUB_OUTPUT"
+
+      - name: Look up cached build
+        id: lookup
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: ${{ env.BISHENGIR_CACHE_PATHS }}
+          lookup-only: true
+
+      - name: Free disk space
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install toolchain
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-${LLVM_VERSION} ninja-build
+
+      - name: Setup ccache
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: bishengir-${{ runner.os }}-clang${{ env.LLVM_VERSION }}
+          max-size: 2G
+
+      - name: Fetch AscendNPU-IR and its LLVM fork
+        if: steps.lookup.outputs.cache-hit != 'true'
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: |
+          scripts/fetch-deps.sh third_party/AscendNPU-IR \
+            "$(git config -f .gitmodules submodule.third_party/AscendNPU-IR.url)" \
+            "$(git ls-tree HEAD third_party/AscendNPU-IR | awk '{print $3}')"
+
+      # LLVM 19 headers use int64_t without <cstdint>, which GCC 15's libstdc++ no longer includes transitively.
+      - name: Configure BiShengIR
+        if: steps.lookup.outputs.cache-hit != 'true'
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: |
+          cmake -G Ninja \
+            -S third_party/AscendNPU-IR/third-party/llvm-project/llvm \
+            -B build-llvm \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-include cstdint" \
+            -DCMAKE_C_COMPILER=clang-${LLVM_VERSION} \
+            -DCMAKE_CXX_COMPILER=clang++-${LLVM_VERSION} \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DLLVM_ENABLE_PROJECTS=mlir \
+            -DLLVM_EXTERNAL_PROJECTS=bishengir \
+            -DLLVM_EXTERNAL_BISHENGIR_SOURCE_DIR="$PWD/third_party/AscendNPU-IR" \
+            -DBISHENGIR_BUILD_STANDALONE_IR_ONLY=ON \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_TARGETS_TO_BUILD=Native \
+            -DLLVM_BSPUB_DAVINCI_BISHENGIR=ON \
+            -DBSPUB_DAVINCI_BISHENGIR=ON \
+            -DLLVM_BSPUB_DAVINCI_BISHENGIR_A5=ON \
+            -DLLVM_BSPUB_DAVINCI_BISHENGIR_A5_NPUIR=ON
+
+      - name: Build BiShengIR
+        if: steps.lookup.outputs.cache-hit != 'true'
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: ninja -C build-llvm BiShengIRHIVMDialect BiShengIRHACCDialect MLIRTensorUtils MLIRLLVMCommonConversion
+
+      # Object files are already inside the static libraries.
+      - name: Prune build tree
+        if: steps.lookup.outputs.cache-hit != 'true'
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: |
+          find build-llvm -name '*.o' -delete
+          du -sh build-llvm
+
+      - name: Save build
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: ${{ env.BISHENGIR_CACHE_PATHS }}
+
+  build-and-test:
+    name: Build and lit
+    needs: bishengir
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout MimIR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.MIMIR_REPOSITORY }}
+          ref: ${{ env.MIMIR_REF }}
+          path: mimir
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ${{ env.PLUGIN_DIR }}
+          persist-credentials: false
+
+      - name: Restore BiShengIR
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ needs.bishengir.outputs.cache-key }}
+          fail-on-cache-miss: true
+          path: ${{ env.BISHENGIR_CACHE_PATHS }}
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      # MimIR's lit needs FileCheck and, for its ll runtime, clang and llvm-link from the same LLVM.
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-${LLVM_VERSION} llvm-${LLVM_VERSION}-tools ninja-build
+          echo "/usr/lib/llvm-${LLVM_VERSION}/bin" >> "$GITHUB_PATH"
+          pip install "lit<24" psutil
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: mimir-${{ runner.os }}-clang${{ env.LLVM_VERSION }}-${{ env.MIMIR_REF }}
+          restore-keys: mimir-${{ runner.os }}-clang${{ env.LLVM_VERSION }}-
+          max-size: 2G
+
+      # The plugin's CMakeLists returns with a status line, not an error, when a dependency is missing.
+      - name: Configure
+        working-directory: mimir
+        run: |
+          ascend="$GITHUB_WORKSPACE/$PLUGIN_DIR"
+          CC=clang-${LLVM_VERSION} CXX=clang++-${LLVM_VERSION} \
+          cmake --preset debug -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DMIM_BUILD_EXAMPLES=OFF \
+            -DMIM_BUILD_PYTHON=OFF \
+            -DMIM_FILECHECK=/usr/bin/FileCheck-${LLVM_VERSION} \
+            -DMLIR_DIR="$ascend/build-llvm/lib/cmake/mlir" \
+            -DBISHENGIR_DIR="$ascend/build-llvm/tools/bishengir" \
+            | tee configure.log
+          if grep -q 'MimIR ascend:' configure.log; then
+            echo "::error::The ascend plugin was skipped at configure time; see the 'MimIR ascend:' line above."
+            exit 1
+          fi
+
+      - name: Build
+        working-directory: mimir
+        run: cmake --build build --target mim mim_all_plugins mim_lit_tests
+
+      - name: Test
+        working-directory: mimir
+        run: python3 lit/lit build/lit -sv --filter 'extra/mimir-ascend'

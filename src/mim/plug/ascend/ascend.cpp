@@ -15,8 +15,8 @@ void register_phases(Flags2Phases& phases) {
 }
 
 constexpr PluginArg Args[] = {
-    {"o=<file>, output=<file>",                                         "Writes emitted MLIR to `<file>`; use `-` for stdout."},
-    {             "ub=<bytes>", "Unified-buffer capacity in bytes for `emit_hivm`. The default is 2031616 (Ascend950PR_9579)."},
+    {"o=<file>, output=<file>", "Writes emitted MLIR to `<file>`; use `-` for stdout."},
+    {"ub=<bytes>", "Unified-buffer capacity in bytes for `emit_hivm`. The default is 2031616 (Ascend950PR_9579)."},
 };
 
 } // namespace

@@ -1,12 +1,11 @@
 #include <optional>
 
+#include <bishengir/Dialect/HACC/IR/HACC.h>
+#include <bishengir/Dialect/HFusion/IR/HFusion.h>
 #include <mlir/Dialect/DLTI/DLTI.h>
 #include <mlir/Dialect/Linalg/IR/Linalg.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/MLIRContext.h>
-
-#include "bishengir/Dialect/HACC/IR/HACC.h"
-#include "bishengir/Dialect/HFusion/IR/HFusion.h"
 
 #include "mim/plug/ascend/ascend.h"
 #include "mim/plug/ascend/emit.h"

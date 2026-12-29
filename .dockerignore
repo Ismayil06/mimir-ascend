@@ -1,0 +1,8 @@
+# The image fetches and builds BiShengIR itself; a local checkout or build would only bloat the context.
+build-llvm/
+third_party/
+.git/modules/
+
+.github/
+docs/
+**/.DS_Store

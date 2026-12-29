@@ -28,6 +28,9 @@ HIVM and HACC come from the [AscendNPU-IR](https://gitcode.com/Ascend/AscendNPU-
 | `src/mim/plug/ascend/hivm.cpp` | `emit_hivm`. Builds an HIVM module with explicit GM/UB placement. |
 | `third_party/AscendNPU-IR` | AscendNPU-IR submodule. Source of `bishengir/Dialect/{HIVM,HACC}` ODS and C++. |
 | `lit/` | FileCheck tests. They do not need CANN. |
+| `Dockerfile`, `.dockerignore` | The self-contained build and test image; see [Docker](#docker). |
+| `scripts/fetch-deps.sh` | Fetches AscendNPU-IR and its `llvm-project` at their pinned commits, retrying the transfers gitcode drops. Used by the Dockerfile and CI. |
+| `.github/workflows/ci.yml` | CI: clang-format, the cached BiShengIR build, and the plugin's lit suite against a pinned MimIR. |
 
 ## How a phase is reached
 
@@ -194,6 +197,82 @@ The plugin links `BiShengIRHIVMDialect`, `BiShengIRHACCDialect`, and the BiSheng
 
 `bishengir-compile -enable-hivm-compile` parses the printed module and rewrites `hivm.hir.vadd` into library calls plus `set_flag` / `wait_flag`. On the CANN 9.1.0 image used while writing this, that link then fails with `undefined symbol: _mlir_ciface_vadd_1d_float`. The same error happens for a handwritten copy of the documented VecAdd kernel, so it is the bitcode link in that install, not a spelling bug in `build`.
 
+## Docker
+
+The `Dockerfile` builds everything from sections 1-4 above inside an Ubuntu 26.04 image and runs the plugin's lit suite, so a remote server needs only Docker and network access, not MLIR, BiShengIR or a MimIR checkout.
+It needs no NPU or CANN either: the tests check the printed MLIR, not a device run.
+
+### Requirements
+
+- Docker 23 or newer, whose default builder is BuildKit (`docker buildx version` prints a version); the Dockerfile uses cache mounts.
+- An `x86_64` or `aarch64` Linux host. `LLVM_TARGETS_TO_BUILD=Native` builds the LLVM backend of whichever it is.
+- About 25 GB of free disk for the build cache and 2 GB of RAM per parallel compile job; cap the jobs with `JOBS` (below) on a small machine.
+- Access to `github.com` (MimIR), `gitcode.com` (AscendNPU-IR and Ascend's `llvm-project`), Docker Hub and the Ubuntu archive.
+
+### Build and test
+
+```sh
+git clone https://github.com/Ismayil06/mimir-ascend.git
+cd mimir-ascend
+docker build -t mimir-ascend .
+docker run --rm mimir-ascend
+```
+
+No `git submodule update` is needed on the host: the image fetches AscendNPU-IR itself, and `.dockerignore` keeps a local `third_party/` and `build-llvm/` out of the build context.
+`docker run` runs `lit -sv --filter extra/mimir-ascend` and exits non-zero if a test fails.
+
+On a 12-core machine with `JOBS=8`, the first build took about 16 minutes: 5 to fetch from gitcode, 5 for BiShengIR, 4 for MimIR, and seconds for the plugin.
+A machine with fewer cores takes proportionally longer for the two compiles; each later build reuses them from Docker's layer cache.
+gitcode tends to cut the `llvm-project` transfer off after a few minutes; `scripts/fetch-deps.sh` retries it, so `retrying (1/3)` in the log is expected and not an error.
+The stages are ordered by how rarely they change:
+
+| Stage | Rebuilt when |
+| --- | --- |
+| `toolchain` | `UBUNTU_VERSION` or `LLVM_VERSION` changes |
+| `bishengir` | `ASCENDNPU_IR_REF` changes (ccache keeps most objects across that) |
+| `mimir` | `MIMIR_REF` changes |
+| `plugin` | anything in this repository changes |
+
+So the usual loop on the server is to edit (or `git pull`), then run `docker build -t mimir-ascend . && docker run --rm mimir-ascend`, which recompiles only the plugin.
+The build copies the working tree, uncommitted changes included.
+
+### Other commands
+
+```sh
+# A shell in /work/mimir, with mim on PATH and the plugin at extra/mimir-ascend.
+docker run --rm -it mimir-ascend bash
+
+# Print the MLIR of one kernel.
+docker run --rm mimir-ascend mim extra/mimir-ascend/lit/add_hivm.mim -X ascend:o=-
+
+# Write it to the host instead.
+mkdir -p out
+docker run --rm -v "$PWD/out:/out" mimir-ascend mim extra/mimir-ascend/lit/add_hivm.mim -X ascend:o=/out/add_hivm.mlir
+
+# Only the tests whose path matches a pattern.
+docker run --rm mimir-ascend lit/lit build/lit -sv --filter 'extra/mimir-ascend/unary'
+```
+
+### Build arguments
+
+Pass any of these with `--build-arg NAME=VALUE`:
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `JOBS` | all cores | Parallel compile jobs for BiShengIR, MimIR and the plugin. |
+| `MIMIR_REF` | `298bf2f…` | MimIR commit to build against. CI pins the same commit in `.github/workflows/ci.yml`; change both together. |
+| `ASCENDNPU_IR_REF` | `bb840a6…` | AscendNPU-IR commit. It has to equal the `third_party/AscendNPU-IR` submodule commit, and the build fails with the right value to pass when it does not. |
+| `MIMIR_REPOSITORY`, `ASCENDNPU_IR_REPOSITORY` | GitHub, gitcode | Clone URLs, e.g. for a mirror. |
+| `LLVM_VERSION` | `22` | Ubuntu's clang, FileCheck and llvm-link. It compiles everything, including Ascend's LLVM 19 fork, and is not the MLIR the plugin links. |
+| `UBUNTU_VERSION` | `26.04` | Base image tag. MimIR needs a C++23 libstdc++, i.e. GCC 15's. |
+
+Behind a proxy, Docker forwards the standard variables to the build: `--build-arg HTTP_PROXY=… --build-arg HTTPS_PROXY=…`.
+After bumping the AscendNPU-IR submodule, the pin can be passed straight from git:
+
+```sh
+docker build -t mimir-ascend --build-arg ASCENDNPU_IR_REF=$(git ls-tree HEAD third_party/AscendNPU-IR | awk '{print $3}') .
+```
+
 ## Future work
 
 ### Elementwise coverage (binary)
@@ -236,7 +315,6 @@ Reserve full Reynolds-style defunctionalization for a deliberate design that all
 
 ### Build, CI, and dependency ergonomics
 
-- Document or script a one-command BiShengIR + MimIR configure (submodule init, BSPUB flags, `BISHENGIR_DIR`), and optionally a CI job that builds `mim_ascend` and runs the `extra/mimir-ascend` lit suite.
 - Keep the AscendNPU-IR submodule pin explicit when bumping; re-run lit after Ascend moves (builder signatures and printer defaults can change).
 - Optional: cache or publish a prebuilt BiShengIR for the pinned commit so contributors are not forced through a full LLVM external-project build.
 - Optional: shrink the link closure if Ascend ships a smaller IR-only install than today’s `STANDALONE_IR_ONLY` dialect set.

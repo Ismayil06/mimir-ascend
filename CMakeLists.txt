@@ -137,8 +137,16 @@ if(NOT MSVC)
     target_compile_options(mim_ascend PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
 endif()
 
+# The BiShengIR archives carry no dependency information, so a single-pass linker such as GNU ld would drop symbols one of them needs from another listed earlier.
+if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED OR CMAKE_LINK_GROUP_USING_RESCAN_SUPPORTED)
+    list(JOIN MIM_ASCEND_BISHENGIR_FOUND_LIBS "," MIM_ASCEND_BISHENGIR_GROUP)
+    set(MIM_ASCEND_BISHENGIR_LINK "$<LINK_GROUP:RESCAN,${MIM_ASCEND_BISHENGIR_GROUP}>")
+else()
+    set(MIM_ASCEND_BISHENGIR_LINK ${MIM_ASCEND_BISHENGIR_FOUND_LIBS})
+endif()
+
 target_link_libraries(mim_ascend PRIVATE
-    ${MIM_ASCEND_BISHENGIR_FOUND_LIBS}
+    ${MIM_ASCEND_BISHENGIR_LINK}
     MLIRArithDialect
     MLIRBufferizationDialect
     MLIRControlFlowInterfaces

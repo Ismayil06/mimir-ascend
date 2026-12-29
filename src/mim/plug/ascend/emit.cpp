@@ -1,10 +1,9 @@
 #include "mim/plug/ascend/emit.h"
 
+#include <bishengir/Dialect/HACC/IR/HACC.h>
 #include <mlir/IR/Diagnostics.h>
 
 #include <mim/plugin.h>
-
-#include "bishengir/Dialect/HACC/IR/HACC.h"
 
 namespace mim::plug::ascend {
 
